@@ -1,0 +1,1050 @@
+local completion_blink = require("buffer-chat.completion.blink")
+local config = require("buffer-chat.config")
+local permission = require("buffer-chat.permission")
+local providers = require("buffer-chat.providers")
+local render = require("buffer-chat.render")
+local session_mod = require("buffer-chat.session")
+local util = require("buffer-chat.util")
+
+local M = {}
+
+local sep_ns = vim.api.nvim_create_namespace("buffer_chat_boundary")
+local hl_ns = vim.api.nvim_create_namespace("buffer_chat_highlights")
+
+---@type table<integer, buffer_chat.View>
+local views_by_buf = {}
+---@type integer?
+local last_buf = nil
+local view_seq = 0
+
+---@class buffer_chat.View
+---@field buf integer
+---@field session buffer_chat.Session
+---@field private _provider_name string
+---@field private _resolved table
+---@field private _cwd? string
+---@field private _auth_hint? string
+---@field private _sep_mark? integer
+---@field private _protected_end_row integer
+---@field private _last_prompt_lines string[]
+---@field private _internal_edit integer
+---@field private _restore_pending boolean
+---@field private _restore_snap boolean
+---@field private _ranges buffer_chat.BlockRange[]
+---@field private _timer? uv.uv_timer_t
+---@field private _dirty boolean
+---@field private _closed boolean
+local View = {}
+View.__index = View
+
+---@param buf integer
+---@return buffer_chat.View?
+function M.get(buf)
+  return views_by_buf[buf]
+end
+
+---@return buffer_chat.View?
+function M.current_or_last()
+  local cur = vim.api.nvim_get_current_buf()
+  if views_by_buf[cur] then
+    return views_by_buf[cur]
+  end
+  if last_buf and views_by_buf[last_buf] and vim.api.nvim_buf_is_valid(last_buf) then
+    return views_by_buf[last_buf]
+  end
+  for buf, view in pairs(views_by_buf) do
+    if vim.api.nvim_buf_is_valid(buf) then
+      return view
+    end
+  end
+  return nil
+end
+
+---@param opts? { provider?: string, cwd?: string, load_session_id?: string, buf?: integer }
+---@return buffer_chat.View?
+function M.open(opts)
+  opts = opts or {}
+  render.setup_highlights()
+
+  local buf = opts.buf
+  if buf and vim.api.nvim_buf_is_valid(buf) and views_by_buf[buf] then
+    local existing = views_by_buf[buf]
+    if existing:load_session(opts) then
+      return existing
+    end
+    return nil
+  end
+  -- Never hijack special plugin/UI buffers (e.g. snacks_dashboard, help, terminal, quickfix).
+  if buf and (not vim.api.nvim_buf_is_valid(buf) or vim.bo[buf].buftype ~= "") then
+    buf = nil
+  end
+
+  local provider_name, provider_cfg = config.get_provider(opts.provider)
+  if not provider_cfg then
+    util.notify("unknown provider: " .. tostring(provider_name), vim.log.levels.ERROR)
+    return nil
+  end
+
+  local resolved, resolve_err = providers.resolve(provider_name, provider_cfg)
+  if not resolved then
+    util.notify(resolve_err or ("failed to resolve provider: " .. tostring(provider_name)), vim.log.levels.ERROR)
+    return nil
+  end
+
+  view_seq = view_seq + 1
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    buf = vim.api.nvim_create_buf(true, true)
+  end
+
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "markdown"
+  vim.bo[buf].modifiable = true
+  vim.b[buf].buffer_chat = true
+
+  local buf_name = string.format("buffer-chat://%s/%d", provider_name, view_seq)
+  pcall(vim.api.nvim_buf_set_name, buf, buf_name)
+
+  local self = setmetatable({
+    buf = buf,
+    session = nil,
+    _provider_name = provider_name,
+    _resolved = resolved,
+    _cwd = opts.cwd or resolved.cwd,
+    _auth_hint = resolved.auth_hint,
+    _sep_mark = nil,
+    _protected_end_row = 4,
+    _last_prompt_lines = { "" },
+    _internal_edit = 0,
+    _restore_pending = false,
+    _restore_snap = false,
+    _ranges = {},
+    _timer = nil,
+    _dirty = false,
+    _closed = false,
+  }, View)
+
+  self.session = self:_create_session()
+
+  views_by_buf[buf] = self
+  last_buf = buf
+
+  -- Initialize empty structure before switching window in
+  self:_init_buffer()
+  self:_setup_keymaps()
+  self:_setup_commands()
+  self:_setup_autocmds()
+  self:_setup_buf_guard()
+
+  vim.api.nvim_set_current_buf(buf)
+  local win = vim.api.nvim_get_current_win()
+  vim.wo[win].wrap = true
+  vim.wo[win].linebreak = true
+
+  self:render_now()
+  self:focus_prompt(false)
+  completion_blink.register()
+
+  self.session:start(opts.load_session_id)
+  return self
+end
+
+---@return buffer_chat.Session
+function View:_create_session()
+  local session
+  session = session_mod.new(self._provider_name, self._resolved, {
+    cwd = self._cwd,
+    auth_hint = self._auth_hint,
+    on_change = function(reason)
+      if self._closed or self.session ~= session then
+        return
+      end
+      if reason == "commands" or reason == "skills" then
+        return
+      end
+      if reason == "stream" then
+        self:schedule_render()
+      else
+        self:render_now()
+      end
+    end,
+    on_permission = function(blk)
+      if self._closed or self.session ~= session then
+        return
+      end
+      local cur_buf = vim.api.nvim_get_current_buf()
+      if cur_buf ~= self.buf then
+        local tc = blk.tool_call or {}
+        local title = tostring(tc.title or tc.name or "tool action")
+        util.notify("permission requested (" .. title .. ") — open chat buffer to respond", vim.log.levels.WARN)
+      end
+    end,
+  })
+  return session
+end
+
+---Replace the active CLI session in this buffer (optionally switching provider or resuming a session).
+---@param opts? { provider?: string, cwd?: string, load_session_id?: string }
+---@return boolean
+function View:load_session(opts)
+  if self._closed then
+    return false
+  end
+  opts = opts or {}
+  local prev_provider = self._provider_name
+  local provider_name, provider_cfg = config.get_provider(opts.provider or self._provider_name)
+  if not provider_cfg then
+    util.notify("unknown provider: " .. tostring(provider_name), vim.log.levels.ERROR)
+    return false
+  end
+  local resolved, resolve_err = providers.resolve(provider_name, provider_cfg)
+  if not resolved then
+    util.notify(resolve_err or ("failed to resolve provider: " .. tostring(provider_name)), vim.log.levels.ERROR)
+    return false
+  end
+
+  if self._timer then
+    pcall(function()
+      self._timer:stop()
+    end)
+  end
+  self._dirty = false
+  self._restore_pending = false
+  self._restore_snap = false
+
+  self._provider_name = provider_name
+  self._resolved = resolved
+  self._cwd = opts.cwd or resolved.cwd
+  self._auth_hint = resolved.auth_hint
+
+  if provider_name ~= prev_provider and vim.api.nvim_buf_is_valid(self.buf) then
+    view_seq = view_seq + 1
+    local buf_name = string.format("buffer-chat://%s/%d", provider_name, view_seq)
+    pcall(vim.api.nvim_buf_set_name, self.buf, buf_name)
+  end
+
+  local old_session = self.session
+  self.session = self:_create_session()
+  if old_session then
+    old_session:stop()
+  end
+
+  self:render_now({ "" }, true)
+  for _, win in ipairs(vim.fn.win_findbuf(self.buf)) do
+    if vim.api.nvim_win_is_valid(win) then
+      pcall(vim.api.nvim_win_call, win, function()
+        vim.fn.winrestview({ topline = 1, topfill = 0, leftcol = 0, skipcol = 0 })
+      end)
+    end
+  end
+  self.session:start(opts.load_session_id)
+  return true
+end
+
+---Start a fresh CLI session and clear the chat transcript in the Neovim buffer.
+function View:clear()
+  if self._closed then
+    return
+  end
+  if self._timer then
+    pcall(function()
+      self._timer:stop()
+    end)
+  end
+  self._dirty = false
+  self._restore_pending = false
+  self._restore_snap = false
+
+  local old_session = self.session
+  self.session = self:_create_session()
+  if old_session then
+    old_session:stop()
+  end
+
+  self:render_now({ "" }, true)
+  for _, win in ipairs(vim.fn.win_findbuf(self.buf)) do
+    if vim.api.nvim_win_is_valid(win) then
+      pcall(vim.api.nvim_win_call, win, function()
+        vim.fn.winrestview({ topline = 1, topfill = 0, leftcol = 0, skipcol = 0 })
+      end)
+    end
+  end
+  self.session:start(nil)
+end
+
+function View:_with_modifiable(fn)
+  if not vim.api.nvim_buf_is_valid(self.buf) then
+    return
+  end
+  local prev = vim.bo[self.buf].modifiable
+  if not prev then
+    vim.bo[self.buf].modifiable = true
+  end
+  self._internal_edit = self._internal_edit + 1
+  local ok, err = pcall(fn)
+  self._internal_edit = math.max(0, self._internal_edit - 1)
+  if vim.api.nvim_buf_is_valid(self.buf) and vim.bo[self.buf].modifiable ~= prev then
+    vim.bo[self.buf].modifiable = prev
+  end
+  if not ok then
+    error(err, 0)
+  end
+end
+
+function View:_snapshot_prompt()
+  if not vim.api.nvim_buf_is_valid(self.buf) then
+    return
+  end
+  local lines = vim.api.nvim_buf_get_lines(self.buf, self._protected_end_row, -1, false)
+  self._last_prompt_lines = (#lines > 0) and lines or { "" }
+end
+
+---@param snap_to_prompt? boolean
+function View:_schedule_restore(snap_to_prompt)
+  if self._closed then
+    return
+  end
+  if snap_to_prompt then
+    self._restore_snap = true
+  end
+  if self._restore_pending then
+    return
+  end
+  self._restore_pending = true
+  vim.schedule(function()
+    if self._closed or not self._restore_pending or not vim.api.nvim_buf_is_valid(self.buf) then
+      return
+    end
+    local snap = self._restore_snap == true
+    self._restore_snap = false
+    self:render_now(self._last_prompt_lines, snap)
+  end)
+end
+
+function View:_setup_buf_guard()
+  vim.api.nvim_buf_attach(self.buf, false, {
+    on_bytes = function(_, _, _, sr, _, _, oer)
+      if self._closed or not vim.api.nvim_buf_is_valid(self.buf) then
+        return true
+      end
+      if self._internal_edit > 0 then
+        return false
+      end
+      if self._restore_pending then
+        return false
+      end
+      if sr < self._protected_end_row then
+        local mode = vim.api.nvim_get_mode().mode:sub(1, 1)
+        local line_count = vim.api.nvim_buf_line_count(self.buf)
+        local crossed_boundary = (sr + oer) >= self._protected_end_row
+        local snap = crossed_boundary or (line_count <= 1) or (mode == "i")
+        self:_schedule_restore(snap)
+        return false
+      end
+      local line_count = vim.api.nvim_buf_line_count(self.buf)
+      if line_count <= self._protected_end_row then
+        self._last_prompt_lines = { "" }
+        self:_schedule_restore(true)
+        return false
+      end
+      self:_snapshot_prompt()
+      return false
+    end,
+  })
+end
+
+function View:_sync_modifiable()
+  if self._closed or not vim.api.nvim_buf_is_valid(self.buf) then
+    return
+  end
+  if vim.api.nvim_get_current_buf() ~= self.buf then
+    return
+  end
+  local want = self:is_cursor_in_prompt()
+  if vim.bo[self.buf].modifiable ~= want then
+    vim.bo[self.buf].modifiable = want
+  end
+end
+
+function View:_init_buffer()
+  local lines = {
+    "# Buffer Chat · " .. self.session.provider_name,
+    "",
+    render.SEPARATOR,
+    render.PROMPT_HEADER,
+    "",
+  }
+  self:_with_modifiable(function()
+    vim.api.nvim_buf_set_lines(self.buf, 0, -1, false, lines)
+  end)
+  self._sep_mark = vim.api.nvim_buf_set_extmark(self.buf, sep_ns, 2, 0, {
+    right_gravity = false,
+  })
+  self._protected_end_row = 4
+  self._last_prompt_lines = { "" }
+end
+
+---@return integer
+function View:_get_sep_row()
+  if not vim.api.nvim_buf_is_valid(self.buf) then
+    return 0
+  end
+  if self._sep_mark then
+    local pos = vim.api.nvim_buf_get_extmark_by_id(self.buf, sep_ns, self._sep_mark, {})
+    if pos and pos[1] ~= nil then
+      local line = vim.api.nvim_buf_get_lines(self.buf, pos[1], pos[1] + 1, false)[1]
+      if line == render.SEPARATOR then
+        return pos[1]
+      end
+    end
+  end
+
+  -- Recover boundary if user accidentally edited/deleted the separator line
+  local all = vim.api.nvim_buf_get_lines(self.buf, 0, -1, false)
+  for i = #all, 1, -1 do
+    if all[i] == render.SEPARATOR then
+      local row = i - 1
+      self._sep_mark = vim.api.nvim_buf_set_extmark(self.buf, sep_ns, row, 0, {
+        id = self._sep_mark,
+        right_gravity = false,
+      })
+      return row
+    end
+  end
+  for i = #all, 1, -1 do
+    if all[i] == render.PROMPT_HEADER then
+      return i - 1
+    end
+  end
+
+  local row = #all
+  self:_with_modifiable(function()
+    vim.api.nvim_buf_set_lines(self.buf, row, row, false, {
+      render.SEPARATOR,
+      render.PROMPT_HEADER,
+      "",
+    })
+  end)
+  self._sep_mark = vim.api.nvim_buf_set_extmark(self.buf, sep_ns, row, 0, {
+    id = self._sep_mark,
+    right_gravity = false,
+  })
+  return row
+end
+
+function View:schedule_render()
+  if self._closed or self._dirty then
+    return
+  end
+  self._dirty = true
+  local delay = config.options.render_throttle_ms or 32
+  if not self._timer then
+    self._timer = vim.uv.new_timer()
+  end
+  if not self._timer then
+    self._dirty = false
+    self:render_now()
+    return
+  end
+  self._timer:start(delay, 0, function()
+    vim.schedule(function()
+      if self._closed then
+        return
+      end
+      self._dirty = false
+      self:render_now()
+    end)
+  end)
+end
+
+---@param override_prompt_lines? string[]
+---@param snap_to_prompt? boolean
+function View:render_now(override_prompt_lines, snap_to_prompt)
+  if self._closed or not vim.api.nvim_buf_is_valid(self.buf) then
+    return
+  end
+  if self._timer then
+    pcall(function()
+      self._timer:stop()
+    end)
+  end
+  self._dirty = false
+
+  local use_prompt = override_prompt_lines or (self._restore_pending and self._last_prompt_lines)
+  local sep_row
+  local need_restore_header
+  if use_prompt then
+    sep_row = math.max(0, self._protected_end_row - 2)
+    need_restore_header = true
+  else
+    sep_row = self:_get_sep_row()
+    -- Ensure separator + prompt header remain intact
+    local tail = vim.api.nvim_buf_get_lines(self.buf, sep_row, sep_row + 2, false)
+    need_restore_header = (tail[1] ~= render.SEPARATOR or tail[2] ~= render.PROMPT_HEADER)
+  end
+
+  local new_lines, hls, ranges = render.build_transcript(self.session)
+  local new_sep_row = #new_lines
+  local delta = new_sep_row - sep_row
+
+  -- Snapshot window cursors & follow state
+  local win_states = {}
+  for _, win in ipairs(vim.fn.win_findbuf(self.buf)) do
+    if vim.api.nvim_win_is_valid(win) then
+      local cur = vim.api.nvim_win_get_cursor(win)
+      local row0 = cur[1] - 1
+      local last_vis = vim.fn.line("w$", win) - 1
+      local in_prompt = row0 > sep_row
+      local at_bottom = last_vis >= math.max(0, sep_row - 2)
+      win_states[#win_states + 1] = {
+        win = win,
+        row0 = row0,
+        col = cur[2],
+        in_prompt = in_prompt,
+        at_bottom = at_bottom,
+      }
+    end
+  end
+
+  self:_with_modifiable(function()
+    if use_prompt then
+      local prompt_lines = (#use_prompt > 0) and use_prompt or { "" }
+      local combined = vim.list_extend(vim.deepcopy(new_lines), { render.SEPARATOR, render.PROMPT_HEADER })
+      vim.list_extend(combined, prompt_lines)
+      vim.api.nvim_buf_set_lines(self.buf, 0, -1, false, combined)
+    elseif need_restore_header then
+      local existing_prompt = vim.api.nvim_buf_get_lines(self.buf, sep_row, -1, false)
+      local start_idx = 1
+      if existing_prompt[1] == render.SEPARATOR then
+        start_idx = 2
+      end
+      if existing_prompt[start_idx] == render.PROMPT_HEADER then
+        start_idx = start_idx + 1
+      end
+      local combined = vim.list_extend(vim.deepcopy(new_lines), { render.SEPARATOR, render.PROMPT_HEADER })
+      if start_idx <= #existing_prompt then
+        for i = start_idx, #existing_prompt do
+          combined[#combined + 1] = existing_prompt[i]
+        end
+      else
+        combined[#combined + 1] = ""
+      end
+      vim.api.nvim_buf_set_lines(self.buf, 0, -1, false, combined)
+    else
+      vim.api.nvim_buf_set_lines(self.buf, 0, sep_row, false, new_lines)
+    end
+  end)
+
+  self._sep_mark = vim.api.nvim_buf_set_extmark(self.buf, sep_ns, new_sep_row, 0, {
+    id = self._sep_mark,
+    right_gravity = false,
+  })
+  self._protected_end_row = new_sep_row + 2
+  self._restore_pending = false
+  self._restore_snap = false
+  self:_snapshot_prompt()
+  self._ranges = ranges
+
+  vim.api.nvim_buf_clear_namespace(self.buf, hl_ns, 0, -1)
+  local line_count = vim.api.nvim_buf_line_count(self.buf)
+  for _, h in ipairs(hls) do
+    if h.row >= 0 and h.row < line_count then
+      if h.col_start == 0 and h.col_end == -1 then
+        pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, h.row, 0, {
+          line_hl_group = h.hl_group,
+        })
+      else
+        pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, h.row, h.col_start, {
+          end_row = h.row,
+          end_col = h.col_end,
+          hl_group = h.hl_group,
+          priority = 200,
+        })
+      end
+    end
+  end
+  if new_sep_row < line_count then
+    pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, new_sep_row, 0, {
+      line_hl_group = "BufferChatSeparator",
+    })
+  end
+  if new_sep_row + 1 < line_count then
+    pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, new_sep_row + 1, 0, {
+      line_hl_group = "BufferChatPromptHeader",
+    })
+  end
+
+  local total_lines = vim.api.nvim_buf_line_count(self.buf)
+  local wb = config.options.winbar and render.build_winbar(self.session) or nil
+  local cur_win = vim.api.nvim_get_current_win()
+  for _, st in ipairs(win_states) do
+    if vim.api.nvim_win_is_valid(st.win) then
+      if wb then
+        vim.wo[st.win].winbar = wb
+      end
+      if snap_to_prompt and st.win == cur_win then
+        local target_row = math.min(total_lines, new_sep_row + 3)
+        pcall(vim.api.nvim_win_set_cursor, st.win, { target_row, 0 })
+      elseif st.in_prompt then
+        local target_row = math.min(total_lines, math.max(new_sep_row + 3, st.row0 + delta + 1))
+        local line_len = #(vim.api.nvim_buf_get_lines(self.buf, target_row - 1, target_row, false)[1] or "")
+        pcall(vim.api.nvim_win_set_cursor, st.win, { target_row, math.min(st.col, line_len) })
+      elseif st.at_bottom and new_sep_row > 0 then
+        local target_row = math.min(total_lines, math.max(1, new_sep_row))
+        if st.win ~= cur_win or vim.api.nvim_get_mode().mode:sub(1, 1) ~= "v" then
+          pcall(vim.api.nvim_win_set_cursor, st.win, { target_row, 0 })
+        end
+      end
+    end
+  end
+
+  self:_sync_modifiable()
+end
+
+---@return string
+function View:get_prompt_text()
+  local sep_row = self:_get_sep_row()
+  local lines = vim.api.nvim_buf_get_lines(self.buf, sep_row + 2, -1, false)
+  return table.concat(lines, "\n")
+end
+
+function View:clear_prompt()
+  local sep_row = self:_get_sep_row()
+  self:_with_modifiable(function()
+    vim.api.nvim_buf_set_lines(self.buf, sep_row + 2, -1, false, { "" })
+  end)
+  self:_snapshot_prompt()
+end
+
+---@param text string
+function View:append_prompt_text(text)
+  if not vim.api.nvim_buf_is_valid(self.buf) then
+    return
+  end
+  local sep_row = self:_get_sep_row()
+  local existing = vim.api.nvim_buf_get_lines(self.buf, sep_row + 2, -1, false)
+  local insert_lines = util.split_lines(text)
+  if #insert_lines == 0 then
+    return
+  end
+  self:_with_modifiable(function()
+    if #existing == 1 and existing[1] == "" then
+      vim.api.nvim_buf_set_lines(self.buf, sep_row + 2, -1, false, insert_lines)
+    else
+      vim.api.nvim_buf_set_lines(self.buf, #existing + sep_row + 2, -1, false, insert_lines)
+    end
+  end)
+  self:_snapshot_prompt()
+end
+
+---@param enter_insert? boolean
+function View:focus_prompt(enter_insert)
+  if not vim.api.nvim_buf_is_valid(self.buf) then
+    return
+  end
+  local sep_row = self:_get_sep_row()
+  local last_row = vim.api.nvim_buf_line_count(self.buf)
+  local target_row = math.max(sep_row + 3, last_row)
+  if target_row > last_row then
+    self:_with_modifiable(function()
+      vim.api.nvim_buf_set_lines(self.buf, last_row, last_row, false, { "" })
+    end)
+    self:_snapshot_prompt()
+    target_row = last_row + 1
+  end
+  local line = vim.api.nvim_buf_get_lines(self.buf, target_row - 1, target_row, false)[1] or ""
+  local win = vim.fn.bufwinid(self.buf)
+  if win ~= -1 and vim.api.nvim_win_is_valid(win) then
+    pcall(vim.api.nvim_win_set_cursor, win, { target_row, #line })
+  end
+  self:_sync_modifiable()
+  if enter_insert then
+    vim.cmd("startinsert!")
+  end
+end
+
+---@param row0? integer
+---@return buffer_chat.BlockRange?
+function View:_collapsible_at(row0)
+  if row0 == nil then
+    row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
+  end
+  for _, r in ipairs(self._ranges) do
+    if r.collapsible and row0 >= r.start_row and row0 <= r.end_row then
+      return r
+    end
+  end
+  return nil
+end
+
+---@return boolean
+function View:toggle_block_at_cursor()
+  local r = self:_collapsible_at()
+  if not r then
+    return false
+  end
+  return self.session:toggle_block(r.block_id)
+end
+
+---@param row0 integer
+---@return boolean
+function View:is_row_in_prompt(row0)
+  local sep_row = self:_get_sep_row()
+  return row0 >= sep_row + 2
+end
+
+---@return boolean
+function View:is_cursor_in_prompt()
+  local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
+  return self:is_row_in_prompt(row0)
+end
+
+---@param trimmed string
+---@return boolean
+function View:_handle_slash_command(trimmed)
+  local cmd, rest = trimmed:match("^/(%S+)%s*(.*)$")
+  if not cmd then
+    return false
+  end
+  cmd = cmd:lower()
+  if cmd == "clear" and rest == "" then
+    self:clear()
+    return true
+  end
+  local target = nil
+  if cmd == "model" or cmd == "models" then
+    target = "model"
+  elseif cmd == "effort" then
+    target = "effort"
+  elseif cmd == "mode" or cmd == "permissions" then
+    target = "mode"
+  else
+    return false
+  end
+
+  if rest ~= "" then
+    local opt = self:_find_target_config_option(self:_build_config_options(), target)
+    if opt then
+      local needle = rest:lower()
+      for _, choice in ipairs(util.flatten_select_options(opt.options)) do
+        local val_l = tostring(choice.value or ""):lower()
+        local name_l = tostring(choice.name or ""):lower()
+        if val_l == needle or name_l == needle then
+          if opt._apply then
+            opt._apply(choice.value)
+          else
+            self.session:apply_config_option(opt.id, choice.value)
+          end
+          return true
+        end
+      end
+    end
+  end
+
+  self:select_config(target)
+  return true
+end
+
+function View:submit()
+  local text = self:get_prompt_text()
+  local trimmed = vim.trim(text)
+  if self:_handle_slash_command(trimmed) then
+    if vim.api.nvim_get_mode().mode:sub(1, 1) == "i" then
+      vim.cmd("stopinsert")
+    end
+    self:clear_prompt()
+    self:focus_prompt(false)
+    return
+  end
+  local ok, err = self.session:send_prompt(text)
+  if not ok then
+    util.notify(err or "failed to send prompt", vim.log.levels.WARN)
+    return
+  end
+  if vim.api.nvim_get_mode().mode:sub(1, 1) == "i" then
+    vim.cmd("stopinsert")
+  end
+  self:clear_prompt()
+  self:render_now()
+  self:focus_prompt(false)
+end
+
+local function format_select_item(item)
+  local prefix = item._group and ("[" .. item._group .. "] ") or ""
+  local desc = item.description and (" — " .. item.description) or ""
+  return prefix .. tostring(item.name or item.value) .. desc
+end
+
+---@return table[]
+function View:_build_config_options()
+  local opts = {}
+  local has_mode = false
+  local has_model = false
+  local mode_idx = nil
+
+  for _, opt in ipairs(self.session.config_options or {}) do
+    opts[#opts + 1] = opt
+    if opt.category == "mode" or opt.id == "mode" then
+      has_mode = true
+      mode_idx = #opts
+    elseif opt.category == "model" or opt.id == "model" then
+      has_model = true
+    end
+  end
+
+  if not has_mode and self.session.modes and type(self.session.modes.availableModes) == "table" and #self.session.modes.availableModes > 0 then
+    local mode_choices = {}
+    for _, m in ipairs(self.session.modes.availableModes) do
+      mode_choices[#mode_choices + 1] = {
+        value = m.id,
+        name = m.name or m.id,
+        description = m.description,
+      }
+    end
+    table.insert(opts, 1, {
+      id = "mode",
+      name = "Mode",
+      category = "mode",
+      type = "select",
+      currentValue = self.session.modes.currentModeId,
+      options = mode_choices,
+      _apply = function(value)
+        self.session:apply_mode(value)
+      end,
+    })
+    mode_idx = 1
+  end
+
+  if not has_model and self.session.models and type(self.session.models.availableModels) == "table" and #self.session.models.availableModels > 0 then
+    local model_choices = {}
+    for _, m in ipairs(self.session.models.availableModels) do
+      model_choices[#model_choices + 1] = {
+        value = m.modelId,
+        name = m.name or m.modelId,
+      }
+    end
+    local model_opt = {
+      id = "model",
+      name = "Model",
+      category = "model",
+      type = "select",
+      currentValue = self.session.models.currentModelId,
+      options = model_choices,
+      _apply = function(value)
+        self.session:apply_model(value)
+      end,
+    }
+    if mode_idx then
+      table.insert(opts, mode_idx + 1, model_opt)
+    else
+      table.insert(opts, 1, model_opt)
+    end
+  end
+
+  return opts
+end
+
+---@param opts table[]
+---@param target string
+---@return table?
+function View:_find_target_config_option(opts, target)
+  local t = target:lower()
+  if t == "effort" or t == "thought_level" then
+    for _, opt in ipairs(opts) do
+      if opt.category == "thought_level" or opt.id == "thought_level" or opt.id == "effort" then
+        return opt
+      end
+    end
+    -- Providers like agy encode effort variants in the model list.
+    for _, opt in ipairs(opts) do
+      if opt.category == "model" or opt.id == "model" then
+        return opt
+      end
+    end
+    return nil
+  end
+  for _, opt in ipairs(opts) do
+    if opt.category == t or opt.id == t then
+      return opt
+    end
+  end
+  return nil
+end
+
+---@param opt table
+function View:_pick_config_option_value(opt)
+  if opt.type == "boolean" then
+    if opt._apply then
+      opt._apply(not opt.currentValue)
+    else
+      self.session:apply_config_option(opt.id, not opt.currentValue)
+    end
+    return
+  end
+  local choices = util.flatten_select_options(opt.options)
+  if #choices == 0 then
+    util.notify("no choices available for " .. tostring(opt.name or opt.id), vim.log.levels.INFO)
+    return
+  end
+  vim.ui.select(choices, {
+    prompt = tostring(opt.name or opt.id) .. " (current: " .. tostring((opt.currentValue ~= nil and opt.currentValue ~= "") and opt.currentValue or "default") .. ")",
+    format_item = format_select_item,
+  }, function(choice)
+    if choice then
+      if opt._apply then
+        opt._apply(choice.value)
+      else
+        self.session:apply_config_option(opt.id, choice.value)
+      end
+    end
+  end)
+end
+
+---@param target? string
+function View:select_config(target)
+  local opts = self:_build_config_options()
+  if #opts == 0 then
+    util.notify("no config options exposed by provider", vim.log.levels.INFO)
+    return
+  end
+  if target and target ~= "" then
+    local matched = self:_find_target_config_option(opts, target)
+    if matched then
+      self:_pick_config_option_value(matched)
+      return
+    end
+  end
+  vim.ui.select(opts, {
+    prompt = "Config option",
+    format_item = function(item)
+      local val = item.currentValue
+      if val == nil or val == "" then
+        val = "default"
+      end
+      return string.format("%s = %s", tostring(item.name or item.id), tostring(val))
+    end,
+  }, function(opt)
+    if opt then
+      self:_pick_config_option_value(opt)
+    end
+  end)
+end
+
+function View:_setup_keymaps()
+  local km = config.options.keymaps
+  local buf = self.buf
+  local function map(mode, lhs, rhs, desc)
+    if lhs and lhs ~= false then
+      vim.keymap.set(mode, lhs, rhs, { buffer = buf, silent = true, desc = "buffer-chat: " .. desc })
+    end
+  end
+
+  map("n", km.send, function()
+    if self:is_cursor_in_prompt() then
+      self:submit()
+    elseif not self:toggle_block_at_cursor() then
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "n", false)
+    end
+  end, "send prompt or toggle block")
+
+  map("i", km.send_insert, function()
+    self:submit()
+  end, "send prompt")
+
+  map("n", km.focus_prompt, function()
+    if self:is_cursor_in_prompt() then
+      self:_sync_modifiable()
+      vim.cmd("startinsert")
+    else
+      self:focus_prompt(true)
+    end
+  end, "focus prompt")
+
+  map("n", km.toggle_block, function()
+    if not self:toggle_block_at_cursor() then
+      pcall(vim.cmd, "normal! za")
+    end
+  end, "toggle thought/tool block")
+
+  map("n", km.cancel, function()
+    self.session:cancel()
+  end, "cancel turn")
+
+  map("n", km.allow_once, function()
+    permission.respond(self.session, "allow_once")
+  end, "allow permission once")
+
+  map("n", km.allow_always, function()
+    permission.respond(self.session, "allow_always")
+  end, "allow permission always")
+
+  map("n", km.reject, function()
+    permission.respond(self.session, "reject")
+  end, "reject permission")
+
+  map("n", km.approve_select, function()
+    permission.respond(self.session, "select")
+  end, "select permission response")
+
+  map("n", km.select_config, function()
+    self:select_config()
+  end, "select config option")
+
+  map("n", km.stop, function()
+    self.session:stop()
+  end, "stop session")
+end
+
+function View:_setup_commands()
+  require("buffer-chat.commands").register_buffer(self.buf)
+end
+
+function View:_setup_autocmds()
+  local group = vim.api.nvim_create_augroup("BufferChatView_" .. tostring(self.buf), { clear = true })
+  vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "InsertEnter", "BufEnter", "WinEnter" }, {
+    group = group,
+    buffer = self.buf,
+    callback = function(ev)
+      if ev.event == "BufEnter" then
+        last_buf = self.buf
+      end
+      self:_sync_modifiable()
+    end,
+  })
+  vim.api.nvim_create_autocmd("InsertEnter", {
+    group = group,
+    buffer = self.buf,
+    callback = function()
+      completion_blink.register()
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = group,
+    buffer = self.buf,
+    callback = function()
+      self:destroy()
+    end,
+  })
+end
+
+function View:destroy()
+  if self._closed then
+    return
+  end
+  self._closed = true
+  views_by_buf[self.buf] = nil
+  if last_buf == self.buf then
+    last_buf = nil
+  end
+  if self._timer then
+    pcall(function()
+      self._timer:stop()
+      self._timer:close()
+    end)
+    self._timer = nil
+  end
+  self.session:stop()
+end
+
+return M
