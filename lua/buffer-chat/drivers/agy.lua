@@ -121,8 +121,11 @@ local function normalize_tool_content(content, cwd)
         out[#out + 1] = {
           type = "diff",
           path = util.shorten_path(tostring(item.path or "file"), cwd),
-          oldText = item.oldText ~= nil and tostring(item.oldText) or "",
-          newText = item.newText ~= nil and tostring(item.newText) or "",
+          file = type(item.path) == "string" and item.path or nil,
+          -- Without an old text, the new text is the whole file.
+          whole = not util.has_cap(item.oldText),
+          oldText = util.has_cap(item.oldText) and tostring(item.oldText) or "",
+          newText = util.has_cap(item.newText) and tostring(item.newText) or "",
         }
       elseif item.type == "content" and type(item.content) == "table" and type(item.content.text) == "string" then
         out[#out + 1] = {
@@ -137,6 +140,25 @@ local function normalize_tool_content(content, cwd)
     end
   end
   return #out > 0 and out or nil
+end
+
+---Build a diff from the input of agy's edit_file and write_file tools.
+---@param input any
+---@param cwd? string
+---@return table[]?
+local function edit_input_to_content(input, cwd)
+  if type(input) ~= "table" or type(input.Path) ~= "string" then
+    return nil
+  end
+  local item = { type = "diff", path = util.shorten_path(input.Path, cwd), file = input.Path }
+  if type(input.Target) == "string" and type(input.Replacement) == "string" then
+    item.oldText, item.newText = input.Target, input.Replacement
+  elseif type(input.Content) == "string" then
+    item.whole, item.oldText, item.newText = true, "", input.Content
+  else
+    return nil
+  end
+  return { item }
 end
 
 ---@param cmds any
@@ -1327,7 +1349,9 @@ function AgyDriver:_on_request(method, params, respond)
 
     self:_emit({
       type = "permission",
-      tool_call = tc,
+      tool_call = vim.tbl_extend("force", tc, {
+        content = normalize_tool_content(tc.content, self._opts.cwd) or edit_input_to_content(tc.rawInput, self._opts.cwd),
+      }),
       options = out_options,
       respond = function(option)
         if not option then
@@ -1671,6 +1695,11 @@ function AgyDriver:_request_prompt(text)
     local reason = type(res) == "table" and (res.stopReason or res.stop_reason) or nil
     turn_cb(nil, { stop_reason = reason or "end_turn" })
   end, 0)
+end
+
+---@return boolean
+function AgyDriver:steer_needs_answers()
+  return true
 end
 
 ---@return boolean

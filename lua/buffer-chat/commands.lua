@@ -457,6 +457,10 @@ function M.register()
     desc = "Resume a saved CLI session (:BufferChatResume [provider] [session_id])",
   })
 
+  vim.api.nvim_create_user_command("BufferChatNext", function()
+    view_mod.goto_waiting()
+  end, { desc = "Go to a chat that needs an answer or has finished" })
+
   vim.api.nvim_create_user_command("BufferChatLog", function()
     local path = config.options.log_file
     if not path or path == "" then

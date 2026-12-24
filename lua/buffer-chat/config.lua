@@ -28,11 +28,20 @@ local M = {}
 ---@field allow_once string|false
 ---@field allow_always string|false
 ---@field reject string|false
+---@field reject_reason string|false
 ---@field approve_select string|false
 ---@field select_config string|false
 ---@field stop string|false
 ---@field handoff string|false
 ---@field review string|false
+---@field quote string|false
+---@field changed_files string|false
+---@field next_prompt string|false
+---@field prev_prompt string|false
+---@field next_change string|false
+---@field prev_change string|false
+---@field next_error string|false
+---@field prev_error string|false
 
 ---@class buffer_chat.CompletionConfig
 ---@field enabled boolean
@@ -54,6 +63,7 @@ local M = {}
 ---@field expand_tools boolean
 ---@field auto_prompt_questions boolean
 ---@field auto_prompt_permissions boolean
+---@field notify_turn_end boolean notify when a turn ends in a chat that is not visible
 ---@field winbar boolean
 ---@field log_file? string
 ---@field completion buffer_chat.CompletionConfig
@@ -82,6 +92,7 @@ M.defaults = {
   expand_tools = false,
   auto_prompt_questions = true,
   auto_prompt_permissions = true,
+  notify_turn_end = true,
   winbar = true,
   log_file = nil,
   completion = {
@@ -101,11 +112,20 @@ M.defaults = {
     allow_once = "<localleader>a",
     allow_always = "<localleader>A",
     reject = "<localleader>r",
+    reject_reason = "<localleader>R",
     approve_select = "<localleader>p",
     select_config = "<localleader>c",
     stop = "<localleader>s",
     handoff = "<localleader>h",
     review = "<localleader>v",
+    quote = "<localleader>q",
+    changed_files = "<localleader>f",
+    next_prompt = "]]",
+    prev_prompt = "[[",
+    next_change = "]c",
+    prev_change = "[c",
+    next_error = "]e",
+    prev_error = "[e",
   },
 }
 

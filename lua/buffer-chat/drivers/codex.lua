@@ -101,11 +101,23 @@ local function file_changes_to_content(changes, cwd)
   end
   for _, ch in ipairs(changes) do
     if type(ch) == "table" then
-      items[#items + 1] = {
+      local item = {
         type = "diff",
         path = util.shorten_path(ch.path or "file", cwd),
-        diff = ch.diff or "",
+        file = ch.path,
       }
+      local kind = type(ch.kind) == "table" and ch.kind.type or ch.kind
+      local body = ch.diff or ""
+      -- Added and deleted files carry the file content instead of a unified diff.
+      if (kind == "add" or kind == "delete") and not body:match("^@@ ") and not body:match("^%-%-%- ") and not body:match("^diff ") then
+        item.whole = true
+        item.deleted = kind == "delete"
+        item.oldText = kind == "delete" and body or ""
+        item.newText = kind == "add" and body or ""
+      else
+        item.diff = body
+      end
+      items[#items + 1] = item
     end
   end
   return items

@@ -51,7 +51,7 @@ function M.stop()
   end
 end
 
----@param action "allow_once"|"allow_always"|"reject"|"select"
+---@param action "allow_once"|"allow_always"|"reject"|"reject_reason"|"select"
 function M.approve(action)
   local v = view.current_or_last()
   if v then

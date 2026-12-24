@@ -180,12 +180,15 @@ local function extract_tool_content(name, input, cwd)
   if type(input) ~= "table" then
     return nil
   end
-  local path = util.shorten_path(tostring(input.file_path or input.path or "file"), cwd)
-  if name == "Write" and type(input.content) == "string" and input.content ~= "" then
+  local file = tostring(input.file_path or input.path or "file")
+  local path = util.shorten_path(file, cwd)
+  if name == "Write" and type(input.content) == "string" then
     return {
       {
         type = "diff",
         path = path,
+        file = file,
+        whole = true,
         oldText = "",
         newText = input.content,
       },
@@ -195,6 +198,8 @@ local function extract_tool_content(name, input, cwd)
       {
         type = "diff",
         path = path,
+        file = file,
+        replace_all = input.replace_all == true,
         oldText = tostring(input.old_string or ""),
         newText = tostring(input.new_string or ""),
       },
@@ -206,6 +211,8 @@ local function extract_tool_content(name, input, cwd)
         items[#items + 1] = {
           type = "diff",
           path = path,
+          file = file,
+          replace_all = e.replace_all == true,
           oldText = tostring(e.old_string or ""),
           newText = tostring(e.new_string or ""),
         }
@@ -1231,6 +1238,7 @@ function ClaudeDriver:_handle_control_request(msg)
         title = title,
         name = tool_name,
         rawInput = req.input,
+        content = extract_tool_content(tool_name, req.input, self._opts.cwd),
       },
       options = options,
       respond = function(option)
@@ -1244,9 +1252,11 @@ function ClaudeDriver:_handle_control_request(msg)
             decision.updatedPermissions = option._suggestions
           end
         else
+          local reason = option and option.reason
           decision = {
             behavior = "deny",
-            message = "User rejected tool execution.",
+            message = reason and ("User rejected tool execution. The user said: " .. reason)
+              or "User rejected tool execution.",
           }
         end
         self:_send_json({
@@ -1330,6 +1340,11 @@ function ClaudeDriver:cancel()
     end)
   end
   self:_send_control({ subtype = "interrupt" })
+end
+
+---@return boolean
+function ClaudeDriver:takes_reject_reason()
+  return true
 end
 
 ---@return boolean

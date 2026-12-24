@@ -1,3 +1,4 @@
+local changes = require("buffer-chat.changes")
 local config = require("buffer-chat.config")
 local drivers = require("buffer-chat.drivers")
 local state = require("buffer-chat.state")
@@ -7,7 +8,7 @@ local M = {}
 
 ---@class buffer_chat.Block
 ---@field id string
----@field kind "user"|"assistant"|"thought"|"tool_call"|"plan"|"permission"|"notice"
+---@field kind "user"|"assistant"|"thought"|"tool_call"|"plan"|"permission"|"notice"|"changes"
 ---@field text? string
 ---@field replayed? boolean
 ---@field expanded? boolean
@@ -35,6 +36,8 @@ local M = {}
 ---@field is_question? boolean
 ---@field is_elicitation? boolean
 ---@field questions? table[]
+---@field files? buffer_chat.ChangedFile[] files edited during a turn
+---@field changes? buffer_chat.Change[] proposed file changes of a permission request
 
 ---@class buffer_chat.Session
 ---@field provider_name string
@@ -122,6 +125,9 @@ function M.new(provider_name, provider_cfg, opts)
     _block_seq = 0,
     _tool_blocks = {},
     _turn_plan_block = nil,
+    _reject_reasons = {},
+    _held_steers = {},
+    last_outcome = nil,
     _turn_active = false,
     _thinking_started_ns = nil,
     _started = false,
@@ -420,6 +426,7 @@ function Session:send_prompt(text, on_done)
   self.driver:send_prompt(trimmed, function(err, res)
     self._turn_active = false
     local reason = type(res) == "table" and res.stop_reason or nil
+    self._held_steers = {}
     self:_settle_steers((err or reason == "cancelled" or reason == "interrupted") and "dropped" or "applied")
     self._turn_plan_block = nil
     self:_resolve_all_permissions_cancelled()
@@ -449,10 +456,13 @@ function Session:send_prompt(text, on_done)
       end
       self:add_notice("info", "Turn stopped: " .. tostring(res.stop_reason))
     end
+    self:_add_changed_files(turn_start_idx + 1)
+    self.last_outcome = err and "failed" or ((reason == "cancelled" or reason == "interrupted") and "cancelled" or "done")
     self:_emit("turn_end")
     if on_done then
       on_done(err, res)
     end
+    self:_send_reject_reasons(not err and reason ~= "cancelled" and reason ~= "interrupted")
   end)
 
   return true
@@ -487,9 +497,13 @@ function Session:steer(text)
     replayed = false,
     steer = "waiting",
   }
-  local ok, err = driver:steer(trimmed, blk.id)
-  if not ok then
-    return false, err or "failed to send message"
+  if #self.pending_permissions > 0 and type(driver.steer_needs_answers) == "function" and driver:steer_needs_answers() then
+    self._held_steers[#self._held_steers + 1] = blk
+  else
+    local ok, err = driver:steer(trimmed, blk.id)
+    if not ok then
+      return false, err or "failed to send message"
+    end
   end
   self.input_history[#self.input_history + 1] = trimmed
   self.blocks[#self.blocks + 1] = blk
@@ -510,6 +524,8 @@ function Session:stop()
   if self.state == "stopped" then
     return
   end
+  self._reject_reasons = {}
+  self._held_steers = {}
   self:_resolve_all_permissions_cancelled()
   self:_finalize_open_tools("cancelled")
   self:_settle_steers("dropped")
@@ -611,10 +627,13 @@ function Session:_on_event(event)
     end
     self:_emit("plan")
   elseif etype == "permission" then
+    local tool_call = event.tool_call or {}
+    local tool_blk = tool_call.toolCallId and self._tool_blocks[tool_call.toolCallId]
     local blk = {
       id = self:_next_block_id(),
       kind = "permission",
-      tool_call = event.tool_call or {},
+      tool_call = tool_call,
+      changes = changes.build(tool_call.content or (tool_blk and tool_blk.content), self.cwd),
       options = type(event.options) == "table" and event.options or {},
       perm_state = "pending",
       chosen_label = nil,
@@ -699,6 +718,16 @@ function Session:_on_event(event)
   elseif etype == "notice" then
     self:add_notice(event.level or "info", tostring(event.text or ""), event.tag)
   end
+end
+
+---@param first integer index of the first block of the turn
+function Session:_add_changed_files(first)
+  local files = changes.edited_files(self.blocks, first, self.cwd)
+  if #files == 0 then
+    return
+  end
+  changes.sync_buffers(files)
+  self:_append_block({ id = self:_next_block_id(), kind = "changes", files = files })
 end
 
 ---@param status "cancelled"|"failed"
@@ -812,6 +841,9 @@ function Session:resolve_permission(block, option)
   if option and option.optionId then
     block.perm_state = "resolved"
     block.chosen_label = option.name or option.optionId
+    if option.reason then
+      block.chosen_label = block.chosen_label .. ": " .. option.reason:gsub("%s+", " ")
+    end
     if block.respond then
       block.respond(option)
     end
@@ -831,8 +863,61 @@ function Session:resolve_permission(block, option)
       self:_set_state("idle")
     end
     self._pre_perm_state = nil
+    if self._turn_active and self.state ~= "cancelling" and self.driver then
+      local held = self._held_steers
+      self._held_steers = {}
+      for _, blk in ipairs(held) do
+        self.driver:steer(blk.text, blk.id)
+      end
+    end
+    -- agy refuses messages while a request is open, so reasons go out after the last answer.
+    -- Agents that take no mid-turn messages get them when the turn ends.
+    if #self._reject_reasons > 0 and self:steer(table.concat(self._reject_reasons, "\n\n")) then
+      self._reject_reasons = {}
+    end
   end
   self:_emit("permission")
+end
+
+---Reject a permission request and tell the agent why.
+---@param block buffer_chat.Block
+---@param reason string
+function Session:reject_permission(block, reason)
+  if not block or block.perm_state ~= "pending" then
+    return
+  end
+  local reject = nil
+  for _, opt in ipairs(block.options or {}) do
+    if opt.kind == "reject_once" or (opt.kind == "reject_always" and not reject) then
+      reject = opt
+      if opt.kind == "reject_once" then
+        break
+      end
+    end
+  end
+
+  local driver = self.driver
+  local inline = reject and driver and type(driver.takes_reject_reason) == "function" and driver:takes_reject_reason()
+  if not inline then
+    local tc = block.tool_call or {}
+    local title = tostring(tc.title or tc.name or "tool action"):gsub("%s+", " ")
+    local text = string.format('I rejected "%s". Reason: %s', (util.truncate_chars(title, 120)), reason)
+    self._reject_reasons[#self._reject_reasons + 1] = text
+  end
+  self:resolve_permission(block, reject and vim.tbl_extend("force", reject, { reason = reason }) or nil)
+end
+
+---Send the reasons an agent could not receive during its turn.
+---@param turn_ok boolean
+function Session:_send_reject_reasons(turn_ok)
+  local reasons = self._reject_reasons
+  if #reasons == 0 then
+    return
+  end
+  self._reject_reasons = {}
+  if not turn_ok or not self:send_prompt(table.concat(reasons, "\n\n")) then
+    self:add_notice("warn", "The rejection reason was not sent to the agent")
+  end
 end
 
 function Session:_resolve_all_permissions_cancelled()

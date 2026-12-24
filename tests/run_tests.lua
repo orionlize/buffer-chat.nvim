@@ -1946,7 +1946,8 @@ run_test("toggling tool block keeps cursor in place even when transcript bottom 
 
   -- Verify precondition: bottom of transcript is visible (at_bottom = true)
   local win = vim.api.nvim_get_current_win()
-  pcall(vim.api.nvim_win_set_height, win, 40)
+  local orig_lines = vim.o.lines
+  vim.o.lines = 60
   vim.cmd("redraw")
   local sep_row = v:_get_sep_row()
   local last_vis = vim.fn.line("w$", win) - 1
@@ -1970,6 +1971,7 @@ run_test("toggling tool block keeps cursor in place even when transcript bottom 
     string.format("cursor moved on collapse: expected {%d, %d}, got {%d, %d}", hdr_row1, target_col, after_collapse[1], after_collapse[2])
   )
 
+  vim.o.lines = orig_lines
   vim.api.nvim_buf_delete(v.buf, { force = true })
 end)
 
@@ -3359,6 +3361,329 @@ run_test("claude resume shows CLI tags as readable text", function()
   }
   assert_true(vim.deep_equal(events, want), "replayed events: " .. vim.inspect(events))
   assert_true(vim.inspect(sessions):find('"/model opus"', 1, true) ~= nil, "title: " .. vim.inspect(sessions))
+end)
+
+run_test("permission requests show file changes as a diff", function()
+  local changes = require("buffer-chat.changes")
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  local function write(name, text)
+    local f = assert(io.open(dir .. "/" .. name, "wb"))
+    f:write(text)
+    f:close()
+  end
+  write("a.lua", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n")
+  write("dup.txt", "x\nx\n")
+  write("crlf.txt", "a\r\nb\r\n")
+
+  local function item(name, extra)
+    return vim.tbl_extend("force", { type = "diff", path = name, file = dir .. "/" .. name }, extra)
+  end
+  local function first(items)
+    return changes.build(items, dir)[1]
+  end
+
+  -- Several edits of one file become one diff with real line numbers.
+  local multi = changes.build({
+    item("a.lua", { oldText = "two", newText = "TWO" }),
+    item("a.lua", { oldText = "six\nseven", newText = "6" }),
+  }, dir)
+  assert_true(#multi == 1, "edits of one file should be grouped")
+  assert_true(multi[1].after == "one\nTWO\nthree\nfour\nfive\n6\n", "after: " .. vim.inspect(multi[1].after))
+  assert_true(multi[1].items[1].diff:find("@@ -1,7 +1,6 @@", 1, true) ~= nil, multi[1].items[1].diff)
+
+  -- An overwrite shows what is lost, and a new file has no old side.
+  local over = first({ item("a.lua", { whole = true, oldText = "", newText = "one\n" }) })
+  assert_true(over.items[1].diff:find("\n-two", 1, true) ~= nil, "overwrite should show removed lines")
+  local new = first({ item("new.txt", { whole = true, oldText = "", newText = "hi\n" }) })
+  assert_true(new.items[1].diff:find("--- /dev/null", 1, true) == 1, "new file header")
+
+  -- Edits that cannot be placed with certainty fall back to the raw snippets.
+  assert_true(first({ item("dup.txt", { oldText = "x", newText = "y" }) }).after == nil, "ambiguous edit")
+  assert_true(first({ item("dup.txt", { oldText = "x", newText = "y", replace_all = true }) }).after == "y\ny\n", "replace_all")
+  assert_true(first({ item("a.lua", { oldText = "nope", newText = "y" }) }).after == nil, "missing text")
+  assert_true(first({ item("crlf.txt", { oldText = "a\nb", newText = "c" }) }).after == "c\n", "CRLF file")
+
+  -- Unified diffs, as sent by codex.
+  local uni = first({ item("a.lua", { diff = "@@ -2,2 +2,2 @@\n two\n-three\n+THREE\n@@ -7,0 +8 @@\n+eight\n" }) })
+  assert_true(uni.after == "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\neight\n", "unified: " .. vim.inspect(uni.after))
+  assert_true(first({ item("a.lua", { diff = "@@ -2 +2 @@\n-wrong\n+x\n" }) }).after == nil, "stale unified diff")
+
+  -- Through the real event flow: codex sends the changes with the tool call, not with the approval.
+  local cfg = require("buffer-chat.config")
+  local auto = cfg.options.auto_prompt_permissions
+  cfg.options.auto_prompt_permissions = false
+  local v = bc.open({ provider = "mock_codex", cwd = dir })
+  wait_for(function() return v.session:is_started() end, 5000, "codex ready")
+  local drv = v.session.driver
+  drv:_on_notification("item/started", { item = {
+    type = "fileChange", id = "fc1", status = "inProgress",
+    changes = {
+      { path = dir .. "/a.lua", kind = { type = "update" }, diff = "@@ -3 +3 @@\n-three\n+THREE\n" },
+      { path = dir .. "/added.txt", kind = { type = "add" }, diff = "new line\n" },
+    },
+  } })
+  drv:_on_server_request("item/fileChange/requestApproval", { itemId = "fc1", grantRoot = "/extra" }, function() end)
+  local blk = v.session.pending_permissions[1]
+  assert_true(blk and #blk.changes == 2, "codex approval should carry two changes")
+  v:render_now()
+  local text = buf_text(v.buf)
+  local card = text:sub((assert(text:find("### Permission Required", 1, true))))
+  for _, want in ipairs({ "```diff", "+THREE", "+new line", "/extra", "reject with reason" }) do
+    assert_true(card:find(want, 1, true) ~= nil, "card misses " .. want .. "\n" .. card)
+  end
+  assert_true(card:find("itemId", 1, true) == nil, "raw JSON should be replaced by the diff")
+
+  cfg.options.auto_prompt_permissions = auto
+  v.session:stop()
+  vim.fn.delete(dir, "rf")
+end)
+
+run_test("rejecting with a reason tells the agent why", function()
+  local orig_input = vim.ui.input
+  local answer
+  vim.ui.input = function(_, cb) cb(answer) end
+  local session_mod = require("buffer-chat.session")
+
+  local function setup(name, driver)
+    local s = session_mod.new(name, { adapter = "claude", cmd = { "true" } }, { cwd = root, on_change = function() end })
+    s.driver = driver
+    s._started = true
+    return s
+  end
+  local options = {
+    { optionId = "cancel", name = "Cancel turn", kind = "reject_always" },
+    { optionId = "no", name = "Deny", kind = "reject_once" },
+  }
+  local log
+  local function ask(s)
+    s:_on_event({ type = "permission", tool_call = { title = "Edit a.txt" }, options = options, respond = function(o)
+      log[#log + 1] = "respond:" .. tostring(o and o.optionId) .. ":" .. tostring(o and o.reason)
+    end })
+    return s.pending_permissions[1]
+  end
+  local function fake(can_steer)
+    local d = {}
+    function d:is_running() return true end
+    function d:can_steer() return can_steer end
+    function d:steer(text) log[#log + 1] = "steer:" .. text return true end
+    function d:send_prompt(text, cb) log[#log + 1] = "prompt:" .. text self.finish = cb end
+    function d:cancel() end
+    function d:stop() end
+    return d
+  end
+
+  local ok, err = pcall(function()
+    -- Claude takes the reason in its response.
+    local sent = {}
+    local claude = drivers.get("claude").new({ cwd = root, provider_cfg = {}, on_event = function() end })
+    claude._send_json = function(_, m) sent[#sent + 1] = m.response.response end
+    local ev
+    claude._emit = function(_, e) ev = e end
+    claude:_handle_control_request({ request_id = "r", request = {
+      subtype = "can_use_tool", tool_name = "Edit",
+      input = { file_path = "/x/a", old_string = "a", new_string = "b" },
+    } })
+    assert_true(ev.tool_call.content[1].newText == "b", "claude request should carry the edit")
+    log = {}
+    local cs = setup("c", claude)
+    cs:_on_event(ev)
+    answer = "use X instead"
+    permission.respond(cs, "reject_reason")
+    assert_true(sent[1].behavior == "deny" and sent[1].message:find("use X instead", 1, true) ~= nil, vim.inspect(sent))
+    assert_true(#cs._reject_reasons == 0, "claude reason must not be sent twice")
+
+    -- Agents that accept mid-turn messages get it once no request is open.
+    log = {}
+    local s = setup("steer", fake(true))
+    s:send_prompt("go")
+    ask(s)
+    ask(s)
+    permission.respond(s, "reject_reason")
+    assert_true(#log == 2 and log[2] == "respond:no:use X instead", vim.inspect(log))
+    permission.respond(s, "reject")
+    assert_true(log[3] == "respond:no:nil", vim.inspect(log))
+    assert_true(#log == 4 and log[4] == 'steer:I rejected "Edit a.txt". Reason: use X instead', vim.inspect(log))
+
+    -- A message typed while agy waits for an answer is held until then.
+    log = {}
+    s = setup("held", fake(true))
+    function s.driver:steer_needs_answers() return true end
+    s:send_prompt("go")
+    local held_blk = ask(s)
+    assert_true(s:steer("hello") and #log == 1, "message should be held: " .. vim.inspect(log))
+    s:resolve_permission(held_blk, options[2])
+    assert_true(log[2] == "respond:no:nil" and log[3] == "steer:hello" and #log == 3, vim.inspect(log))
+
+    -- Others get it when the turn ends.
+    log = {}
+    s = setup("queue", fake(false))
+    s:send_prompt("go")
+    ask(s)
+    permission.respond(s, "reject_reason")
+    assert_true(#log == 2 and log[2] == "respond:no:use X instead", vim.inspect(log))
+    s.driver.finish(nil, { stop_reason = "end_turn" })
+    assert_true(log[3] == 'prompt:I rejected "Edit a.txt". Reason: use X instead', vim.inspect(log))
+
+    -- A cancelled turn drops it and says so.
+    ask(s)
+    permission.respond(s, "reject_reason")
+    local n = #log
+    s.driver.finish(nil, { stop_reason = "cancelled" })
+    assert_true(#log == n, "cancelled turn must not start another one")
+    assert_true(s.blocks[#s.blocks].text:find("not sent", 1, true) ~= nil, "missing notice")
+
+    -- Dismissing keeps the request; an empty reason is a plain rejection.
+    log = {}
+    s:send_prompt("again")
+    local blk = ask(s)
+    answer = nil
+    permission.respond(s, "reject_reason")
+    assert_true(blk.perm_state == "pending" and not blk._prompting, "dismiss should keep the request")
+    answer = "  "
+    permission.respond(s, "reject_reason")
+    assert_true(log[2] == "respond:no:nil", vim.inspect(log))
+  end)
+  vim.ui.input = orig_input
+  assert_true(ok, tostring(err))
+end)
+
+run_test("turns end with the edited files, which open in quickfix", function()
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  dir = vim.uv.fs_realpath(dir)
+  local function write(name, text)
+    local f = assert(io.open(dir .. "/" .. name, "wb"))
+    f:write(text)
+    f:close()
+  end
+  write("clean.txt", "1\n2\n3\n4\n5\n")
+  write("dirty.txt", "1\n2\n3\n")
+  local autoread = vim.o.autoread
+  vim.o.autoread = true
+  vim.cmd("edit " .. dir .. "/clean.txt")
+  local clean = vim.api.nvim_get_current_buf()
+  vim.cmd("edit " .. dir .. "/dirty.txt")
+  local dirty = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(dirty, 0, 1, false, { "mine" })
+
+  local v = bc.open({ provider = "mock_codex", cwd = dir })
+  wait_for(function() return v.session:is_started() end, 5000, "ready")
+  local s, finish = v.session, nil
+  local real = s.driver.send_prompt
+  s.driver.send_prompt = function(_, _, cb) finish = cb end
+  assert_true(s:send_prompt("edit things"))
+  local function edit(id, status, name, extra)
+    s:_on_event({ type = "tool_call", id = id, title = "Edit " .. name, tool_kind = "edit", status = status, content = {
+      vim.tbl_extend("force", { type = "diff", path = name, file = dir .. "/" .. name }, extra),
+    } })
+  end
+  write("clean.txt", "1\n2\n3\nFOUR\nfive\nsix\n")
+  write("dirty.txt", "1\n3\n")
+  edit("e1", "completed", "clean.txt", { oldText = "4\n5", newText = "FOUR\nfive\nsix" })
+  edit("e2", "completed", "dirty.txt", { diff = "@@ -1,3 +1,2 @@\n 1\n-2\n 3\n" })
+  edit("e3", "failed", "rejected.txt", { oldText = "a", newText = "b" })
+  edit("e4", "completed", "new.txt", { whole = true, oldText = "", newText = "x\n" })
+  s:_on_event({ type = "tool_call", id = "td", title = "Turn diff", tool_kind = "edit", status = "completed",
+    content = { { type = "diff", path = "turn diff", diff = "@@ -1 +1 @@\n-a\n+b\n" } } })
+  finish(nil, { stop_reason = "end_turn" })
+
+  local ok, err = pcall(function()
+    local text = buf_text(v.buf)
+    for _, want in ipairs({ "Edited 3 files", "clean.txt  +3 -2", "dirty.txt  +0 -1  (this file has unsaved", "new.txt  written" }) do
+      assert_true(text:find(want, 1, true) ~= nil, "missing " .. want .. "\n" .. text)
+    end
+    assert_true(vim.api.nvim_buf_get_lines(clean, 3, 4, false)[1] == "FOUR", "clean buffer should be reloaded")
+    assert_true(vim.api.nvim_buf_get_lines(dirty, 0, 1, false)[1] == "mine", "unsaved changes must survive")
+
+    local chat_win = vim.api.nvim_get_current_win()
+    assert_true(v:open_changed_files(), "quickfix")
+    local qf = vim.fn.getqflist()
+    local got = vim.tbl_map(function(i) return vim.fs.basename(vim.api.nvim_buf_get_name(i.bufnr)) .. ":" .. i.lnum .. ":" .. i.text end, qf)
+    assert_true(vim.deep_equal(got, { "clean.txt:4:+ FOUR", "dirty.txt:2:- 2", "new.txt:1:written" }), vim.inspect(got))
+    vim.cmd("cc 1")
+    assert_true(vim.api.nvim_win_get_buf(chat_win) == v.buf, "opening an entry must not replace the chat")
+    assert_true(vim.api.nvim_get_current_buf() == clean, "entry should open the file")
+    vim.cmd("cclose")
+    if vim.api.nvim_get_current_win() ~= chat_win then vim.cmd("close") end
+    vim.api.nvim_set_current_win(chat_win)
+
+    -- Jumps, with the edit rows rather than the role header above them.
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    local function line() return vim.api.nvim_get_current_line() end
+    v:jump("prompt", 1)
+    assert_true(line() == "## You", line())
+    v:jump("change", 1)
+    assert_true(line():find("Edit clean.txt", 1, true) ~= nil, line())
+    v:jump("error", 1)
+    assert_true(line():find("Edit rejected.txt", 1, true) ~= nil, line())
+    v:jump("prompt", 1)
+    assert_true(v:is_cursor_in_prompt(), "after the last message comes the input area")
+    v:jump("prompt", -1)
+    assert_true(line() == "## You", line())
+  end)
+  s.driver.send_prompt = real
+  s:stop()
+  vim.o.autoread = autoread
+  vim.api.nvim_buf_delete(v.buf, { force = true })
+  vim.api.nvim_buf_delete(clean, { force = true })
+  vim.api.nvim_buf_delete(dirty, { force = true })
+  vim.fn.delete(dir, "rf")
+  assert_true(ok, tostring(err))
+end)
+
+run_test("quotes collect in the prompt, and hidden chats announce the end of a turn", function()
+  local v = bc.open({ provider = "mock_codex" })
+  wait_for(function() return v.session:is_started() end, 5000, "ready")
+  local s, finish = v.session, nil
+  s.driver.send_prompt = function(_, _, cb) finish = cb end
+  local orig_input, orig_notify, notes = vim.ui.input, vim.notify, {}
+  local answer = "why?"
+  vim.ui.input = function(_, cb) cb(answer) end
+  vim.notify = function(m) notes[#notes + 1] = m end
+  local other
+  local ok, err = pcall(function()
+    s:send_prompt("go")
+    s:_on_event({ type = "assistant_delta", text = "first line\nsecond line" })
+    s:_on_event({ type = "tool_call", id = "t", title = "Edit a.txt", tool_kind = "edit", status = "completed", raw_output = "OUT" })
+    s:toggle_block(s.blocks[#s.blocks].id)
+    v:render_now()
+
+    vim.fn.search("^first line", "w")
+    vim.api.nvim_feedkeys(vim.keycode("Vj<localleader>q"), "xt", false)
+    assert_true(v:get_prompt_text() == "> first line\n> second line\n\nwhy?", vim.inspect(v:get_prompt_text()))
+    assert_true(vim.api.nvim_get_mode().mode == "n", "visual mode should end")
+    vim.fn.search("^OUT", "w")
+    answer = ""
+    vim.cmd("BufferChatQuote")
+    assert_true(v:get_prompt_text():sub(-#"why?\n\nAbout Edit a.txt:\n> OUT") == "why?\n\nAbout Edit a.txt:\n> OUT", vim.inspect(v:get_prompt_text()))
+    local before = v:get_prompt_text()
+    answer = nil
+    vim.cmd("BufferChatQuote")
+    v:focus_prompt(false)
+    answer = "x"
+    vim.cmd("BufferChatQuote")
+    assert_true(v:get_prompt_text() == before, "dismissing, or quoting the prompt, adds nothing")
+
+    vim.wait(50)
+    notes = {}
+    finish(nil, { stop_reason = "end_turn" })
+    vim.wait(50)
+    assert_true(#notes == 0, "a visible chat needs no notification")
+    s:send_prompt("again")
+    vim.cmd("enew")
+    other = vim.api.nvim_get_current_buf()
+    finish(nil, { stop_reason = "end_turn" })
+    vim.wait(50)
+    assert_true(#notes == 1 and notes[1]:find("finished", 1, true) ~= nil, vim.inspect(notes))
+    vim.cmd("BufferChatNext")
+    assert_true(vim.api.nvim_get_current_buf() == v.buf and not v._unseen, "should open the finished chat")
+  end)
+  vim.ui.input, vim.notify = orig_input, orig_notify
+  s:stop()
+  vim.api.nvim_buf_delete(v.buf, { force = true })
+  if other then pcall(vim.api.nvim_buf_delete, other, { force = true }) end
+  assert_true(ok, tostring(err))
 end)
 
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
