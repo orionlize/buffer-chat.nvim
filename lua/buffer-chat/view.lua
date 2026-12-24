@@ -39,6 +39,7 @@ local view_seq = 0
 ---@field private _timer? uv.uv_timer_t
 ---@field private _dirty boolean
 ---@field private _closed boolean
+---@field private _initial_prompt? string
 local View = {}
 View.__index = View
 
@@ -94,7 +95,7 @@ function M.find_running(provider_name, preferred_buf)
   return nil
 end
 
----@param opts? { provider?: string, cwd?: string, load_session_id?: string, buf?: integer, warm_client?: table }
+---@param opts? { provider?: string, cwd?: string, load_session_id?: string, buf?: integer, warm_client?: table, overrides?: table, initial_prompt?: string }
 ---@return buffer_chat.View?
 function M.open(opts)
   opts = opts or {}
@@ -125,6 +126,9 @@ function M.open(opts)
     discard_warm()
     util.notify("unknown provider: " .. tostring(provider_name), vim.log.levels.ERROR)
     return nil
+  end
+  if opts.overrides then
+    provider_cfg = vim.tbl_extend("force", provider_cfg, opts.overrides)
   end
 
   local resolved, resolve_err = providers.resolve(provider_name, provider_cfg)
@@ -170,6 +174,7 @@ function M.open(opts)
     _timer = nil,
     _dirty = false,
     _closed = false,
+    _initial_prompt = opts.initial_prompt,
   }, View)
 
   self.session = self:_create_session(opts.warm_client)
@@ -190,11 +195,30 @@ function M.open(opts)
   vim.wo[win].linebreak = true
 
   self:render_now()
+  if self._initial_prompt then
+    self:append_prompt_text(self._initial_prompt)
+    self._initial_prompt = self:get_prompt_text()
+  end
   self:focus_prompt(false)
   completion_blink.register()
 
   self.session:start(opts.load_session_id)
   return self
+end
+
+---Send the prompt given to open() once the CLI is ready, unless the user edited it meanwhile.
+---If the CLI never gets ready, the text stays in the prompt area.
+function View:_send_initial_prompt()
+  local text = self._initial_prompt
+  self._initial_prompt = nil
+  if not text or self:get_prompt_text() ~= text then
+    return
+  end
+  if self.session:send_prompt(text) then
+    self:clear_prompt()
+    self:render_now()
+    self:focus_prompt(false)
+  end
 end
 
 ---@param blk? buffer_chat.Block
@@ -263,6 +287,8 @@ function View:_create_session(warm_client)
         self:render_now()
         if reason == "permission" then
           self:_maybe_auto_prompt()
+        elseif reason == "ready" then
+          self:_send_initial_prompt()
         end
       end
     end,
@@ -299,6 +325,7 @@ function View:load_session(opts)
     discard_warm()
     return false
   end
+  self._initial_prompt = nil
   local prev_provider = self._provider_name
   local provider_name, provider_cfg = config.get_provider(opts.provider or self._provider_name)
   if not provider_cfg then
@@ -358,6 +385,7 @@ function View:clear()
   if self._closed then
     return
   end
+  self._initial_prompt = nil
   if self._timer then
     pcall(function()
       self._timer:stop()
@@ -1017,7 +1045,12 @@ function View:submit()
     self:focus_prompt(false)
     return
   end
-  local ok, err = self.session:send_prompt(text)
+  local ok, err
+  if self.session:is_busy() then
+    ok, err = self.session:steer(text)
+  else
+    ok, err = self.session:send_prompt(text)
+  end
   if not ok then
     util.notify(err or "failed to send prompt", vim.log.levels.WARN)
     return
@@ -1254,6 +1287,14 @@ function View:_setup_keymaps()
   map("n", km.stop, function()
     self.session:stop()
   end, "stop session")
+
+  map("n", km.handoff, function()
+    require("buffer-chat.relay").handoff()
+  end, "hand off to a new chat")
+
+  map("n", km.review, function()
+    require("buffer-chat.relay").review()
+  end, "review last answer with another provider")
 end
 
 function View:_setup_commands()

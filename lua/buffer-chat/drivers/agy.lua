@@ -1016,6 +1016,10 @@ function M.new(opts)
     _always_allowed_rules = {},
     _loading_session = false,
     _stopping = false,
+    _turn_cb = nil,
+    _open_prompts = 0,
+    _steer_ids = {},
+    _last_chunk = nil,
   }, AgyDriver)
 end
 
@@ -1116,6 +1120,30 @@ function AgyDriver:_apply_session_state(result)
   end
 end
 
+---The CLI does not say when it picks up a mid-turn message; the start of the next step is the closest sign.
+---@param kind? string
+---@param update table
+function AgyDriver:_track_steers(kind, update)
+  local chunk
+  if kind == "agent_message_chunk" then
+    chunk = "message:" .. tostring(update.messageId)
+  elseif kind == "agent_thought_chunk" then
+    chunk = "thought"
+  elseif kind == "tool_call" then
+    chunk = "tool:" .. tostring(update.toolCallId or update.id)
+  else
+    return
+  end
+  if chunk ~= self._last_chunk and #self._steer_ids > 0 then
+    local ids = self._steer_ids
+    self._steer_ids = {}
+    for _, id in ipairs(ids) do
+      self:_emit({ type = "steer_applied", id = id })
+    end
+  end
+  self._last_chunk = chunk
+end
+
 ---@param method string
 ---@param params table
 function AgyDriver:_on_notification(method, params)
@@ -1125,6 +1153,7 @@ function AgyDriver:_on_notification(method, params)
   end
   local update = type(params.update) == "table" and params.update or params
   local kind = update.sessionUpdate or update.type
+  self:_track_steers(kind, update)
 
   if kind == "agent_message_chunk" then
     local text = extract_text_content(update.content)
@@ -1598,26 +1627,64 @@ function AgyDriver:send_prompt(text, cb)
     cb({ message = "agy ACP session is not running" }, nil)
     return
   end
+  self._turn_cb = cb
+  self._open_prompts = 0
+  self._steer_ids = {}
+  self._last_chunk = nil
+  self:_request_prompt(text)
+end
+
+---A mid-turn prompt makes the CLI answer the earlier request at once while work goes on,
+---so the turn ends only when no request is left open.
+---@param text string
+function AgyDriver:_request_prompt(text)
+  local turn_cb = self._turn_cb
+  self._open_prompts = self._open_prompts + 1
   self._client:request("session/prompt", {
     sessionId = self._session_id,
     prompt = {
       { type = "text", text = text },
     },
   }, function(err, res)
-    if err then
-      cb(err, nil)
+    if self._turn_cb ~= turn_cb or not turn_cb then
       return
     end
-    if type(res) == "table" then
+    self._open_prompts = self._open_prompts - 1
+    if not err and type(res) == "table" then
       local usage_ev = normalize_usage(res.usage, res)
       if usage_ev then
         self:_emit(usage_ev)
       end
-      cb(nil, { stop_reason = res.stopReason or res.stop_reason or "end_turn" })
+    end
+    if self._open_prompts > 0 then
+      if err and not self._stopping then
+        self:_emit({ type = "notice", level = "error", text = "Prompt failed: " .. tostring(err.message or err) })
+      end
       return
     end
-    cb(nil, { stop_reason = "end_turn" })
+    self._turn_cb = nil
+    self._steer_ids = {}
+    if err then
+      turn_cb(err, nil)
+      return
+    end
+    local reason = type(res) == "table" and (res.stopReason or res.stop_reason) or nil
+    turn_cb(nil, { stop_reason = reason or "end_turn" })
   end, 0)
+end
+
+---@return boolean
+function AgyDriver:can_steer()
+  return self._turn_cb ~= nil and self:is_running()
+end
+
+---@param text string
+---@param id string
+---@return boolean, string?
+function AgyDriver:steer(text, id)
+  self._steer_ids[#self._steer_ids + 1] = id
+  self:_request_prompt(text)
+  return true
 end
 
 function AgyDriver:cancel()

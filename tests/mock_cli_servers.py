@@ -33,6 +33,7 @@ def run_agy():
     current_model = "gemini-4-neon-high"
     current_effort = "high"
     pending_cancel = {"id": None}
+    held = {"id": None}
     client_caps = {}
 
     def config_options():
@@ -180,6 +181,22 @@ def run_agy():
         elif method == "session/prompt":
             prompt_blocks = params.get("prompt") or []
             text = "".join(b.get("text", "") for b in prompt_blocks if isinstance(b, dict))
+            if text == "TRIGGER_HOLD":
+                held["id"] = mid
+                send_update(session_id, {"sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": {"type": "text", "text": "Wor"}})
+                continue
+            if held["id"] is not None:
+                # Like the real CLI: the earlier request ends at once, the work goes on.
+                send({"jsonrpc": "2.0", "id": held["id"], "result": {"stopReason": "end_turn"}})
+                held["id"] = None
+                if text == "STEER_CANCEL":
+                    pending_cancel["id"] = mid
+                    continue
+                send_update(session_id, {"sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": {"type": "text", "text": "king."}})
+                time.sleep(0.1)
+                send_update(session_id, {"sessionUpdate": "agent_message_chunk", "messageId": "m2", "content": {"type": "text", "text": "Got " + text}})
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
             if text == "TRIGGER_CANCEL":
                 pending_cancel["id"] = mid
                 send_update(session_id, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Working..."}})
@@ -358,6 +375,17 @@ def run_claude():
     model = "sonnet"
     perm_mode = "manual"
     active_cancel = False
+    held = None
+    queued = None
+
+    def text_delta(text):
+        send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}})
+
+    def replay(m):
+        send({"type": "user", "isReplay": True, "uuid": m.get("uuid"), "message": m.get("message")})
+
+    def finish(reason="end_turn"):
+        send({"type": "result", "subtype": "success", "session_id": session_id, "stop_reason": reason})
 
     while True:
         msg = read_msg()
@@ -403,6 +431,14 @@ def run_claude():
                 send({
                     "type": "control_response",
                     "response": {"subtype": "success", "request_id": req_id},
+                })
+            elif subtype == "cancel_async_message":
+                hit = queued is not None and queued.get("uuid") == req.get("message_uuid")
+                if hit:
+                    queued = None
+                send({
+                    "type": "control_response",
+                    "response": {"subtype": "success", "request_id": req_id, "response": {"cancelled": hit}},
                 })
             elif subtype == "interrupt":
                 if active_cancel:
@@ -465,6 +501,29 @@ def run_claude():
                         "permission_suggestions": [{"type": "addRules", "rules": []}],
                     },
                 })
+                continue
+
+            if text in ("HOLD_MERGE", "HOLD_SEPARATE", "HOLD_BETWEEN", "HOLD_QUEUE"):
+                held = text
+                text_delta("Wor")
+                continue
+            if held:
+                mode, held = held, None
+                if mode == "HOLD_QUEUE":
+                    queued = msg
+                    active_cancel = True
+                    continue
+                text_delta("king.")
+                if mode != "HOLD_MERGE":
+                    finish()
+                if mode == "HOLD_BETWEEN":
+                    queued = msg
+                    continue
+                time.sleep(0.1)
+                replay(msg)
+                send({"type": "stream_event", "event": {"type": "message_start"}})
+                text_delta("Got " + text)
+                finish()
                 continue
 
             if text == "TRIGGER_CANCEL":

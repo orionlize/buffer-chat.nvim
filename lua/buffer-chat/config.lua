@@ -31,6 +31,8 @@ local M = {}
 ---@field approve_select string|false
 ---@field select_config string|false
 ---@field stop string|false
+---@field handoff string|false
+---@field review string|false
 
 ---@class buffer_chat.CompletionConfig
 ---@field enabled boolean
@@ -42,6 +44,7 @@ local M = {}
 
 ---@class buffer_chat.Config
 ---@field default_provider string
+---@field review_provider string|false provider for :BufferChatReview; false asks each time
 ---@field providers table<string, buffer_chat.ProviderConfig>
 ---@field request_timeout_ms integer
 ---@field render_throttle_ms integer
@@ -59,6 +62,7 @@ local M = {}
 ---@type buffer_chat.Config
 M.defaults = {
   default_provider = "agy",
+  review_provider = "claude",
   providers = {
     agy = {
       adapter = "agy",
@@ -100,6 +104,8 @@ M.defaults = {
     approve_select = "<localleader>p",
     select_config = "<localleader>c",
     stop = "<localleader>s",
+    handoff = "<localleader>h",
+    review = "<localleader>v",
   },
 }
 

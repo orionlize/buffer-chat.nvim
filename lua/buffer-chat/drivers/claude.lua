@@ -57,6 +57,7 @@ local function build_cmd(cfg, resume_session_id)
       "stream-json",
       "--verbose",
       "--include-partial-messages",
+      "--replay-user-messages",
       "--permission-prompt-tool",
       "stdio",
     }
@@ -300,7 +301,6 @@ local function candidate_project_dirs(cwd)
   return { base .. b, base .. a }
 end
 
----@param path string
 ---Tags the CLI wraps around its own entries in the transcript.
 local CLI_TAGS = {
   ["task-notification"] = true,
@@ -381,6 +381,7 @@ local function title_from_user_text(text)
   return nil
 end
 
+---@param path string
 ---@return string?
 local function extract_session_title(path)
   local f = io.open(path, "r")
@@ -514,6 +515,11 @@ function M.new(opts)
     _ctrl_seq = 0,
     _pending_controls = {},
     _active_turn_cb = nil,
+    _can_steer = false,
+    _steers = {},
+    _withdrawn = {},
+    _cancelling = false,
+    _between_turns = false,
     _stream_blocks = {},
     _msg_streamed_text = false,
     _msg_streamed_thought = false,
@@ -569,6 +575,8 @@ function ClaudeDriver:start(resume_session_id, cb)
   end
   local cmd = build_cmd(self._pcfg, resume_session_id)
   util.log("spawn", cmd)
+  -- Without the echo we could not tell which result ends the turn.
+  self._can_steer = vim.tbl_contains(cmd, "--replay-user-messages")
 
   self._transport = transport_mod.new({
     cmd = cmd,
@@ -739,6 +747,7 @@ function ClaudeDriver:_fail_pending(msg)
   for _, cb in pairs(ctrls) do
     cb({ message = msg }, nil)
   end
+  self._steers = {}
   local turn_cb = self._active_turn_cb
   self._active_turn_cb = nil
   if turn_cb then
@@ -836,6 +845,10 @@ function ClaudeDriver:_on_line(line)
   end
 
   if mtype == "user" and type(msg.message) == "table" then
+    if msg.isReplay then
+      self:_on_replayed_message(msg.uuid)
+      return
+    end
     self:_handle_user_message(msg.message, parent_id)
     return
   end
@@ -871,11 +884,23 @@ function ClaudeDriver:_on_line(line)
       })
     end
 
-    local cb = self._active_turn_cb
-    self._active_turn_cb = nil
+    -- A queued message the CLI has not picked up yet runs right after this result.
+    local continues = self._active_turn_cb ~= nil and not self._cancelling and next(self._steers) ~= nil
+    local cb = nil
+    if continues then
+      self._between_turns = true
+    else
+      cb = self._active_turn_cb
+      self._active_turn_cb = nil
+      self._steers = {}
+    end
     self._stream_blocks = {}
 
-    if msg.is_error or (msg.subtype and msg.subtype ~= "success") then
+    local failed = msg.is_error or (msg.subtype and msg.subtype ~= "success")
+    if failed and cb and self._cancelling then
+      -- The CLI reports an interrupted tool as an execution error.
+      cb(nil, { stop_reason = "cancelled" })
+    elseif failed then
       local err_msg = nil
       if type(msg.result) == "string" and msg.result ~= "" then
         err_msg = msg.result
@@ -897,6 +922,9 @@ function ClaudeDriver:_on_line(line)
         local reason = msg.stop_reason or "end_turn"
         cb(nil, { stop_reason = reason })
       end
+    end
+    if continues then
+      self._turn_streamed_text = false
     end
     return
   end
@@ -1252,6 +1280,9 @@ function ClaudeDriver:send_prompt(text, cb)
     return
   end
   self._active_turn_cb = cb
+  self._steers = {}
+  self._cancelling = false
+  self._between_turns = false
   self._stream_blocks = {}
   self._msg_streamed_text = false
   self._msg_streamed_thought = false
@@ -1280,7 +1311,68 @@ function ClaudeDriver:cancel()
   if not self._active_turn_cb or not self:is_running() then
     return
   end
+  self._cancelling = true
+  -- An interrupt alone leaves queued messages in place, and the CLI would go on to run them.
+  local turn_cb = self._active_turn_cb
+  for uuid in pairs(self._steers) do
+    self._withdrawn[uuid] = true
+    self:_send_control({ subtype = "cancel_async_message", message_uuid = uuid }, function(err, resp)
+      if err or type(resp) ~= "table" or resp.cancelled ~= true then
+        return
+      end
+      self._withdrawn[uuid] = nil
+      self._steers[uuid] = nil
+      -- Nothing was running, so no further result will arrive to end the turn.
+      if self._between_turns and next(self._steers) == nil and turn_cb and self._active_turn_cb == turn_cb then
+        self._active_turn_cb = nil
+        turn_cb(nil, { stop_reason = "cancelled" })
+      end
+    end)
+  end
   self:_send_control({ subtype = "interrupt" })
+end
+
+---@return boolean
+function ClaudeDriver:can_steer()
+  return self._can_steer and self._active_turn_cb ~= nil and self:is_running()
+end
+
+---@param text string
+---@param id string
+---@return boolean, string?
+function ClaudeDriver:steer(text, id)
+  local hex = assert(vim.uv.random(16)):gsub(".", function(c)
+    return string.format("%02x", c:byte())
+  end)
+  local uuid = string.format("%s-%s-4%s-a%s-%s", hex:sub(1, 8), hex:sub(9, 12), hex:sub(14, 16), hex:sub(18, 20), hex:sub(21, 32))
+  local ok, err = self:_send_json({
+    type = "user",
+    uuid = uuid,
+    session_id = self._session_id,
+    message = { role = "user", content = { { type = "text", text = text } } },
+  })
+  if ok then
+    self._steers[uuid] = id
+  end
+  return ok, err
+end
+
+---The CLI echoes a message when it hands it to the model.
+---@param uuid? string
+function ClaudeDriver:_on_replayed_message(uuid)
+  if not uuid then
+    return
+  end
+  local id = self._steers[uuid]
+  if id then
+    self._steers[uuid] = nil
+    self._between_turns = false
+    self:_emit({ type = "steer_applied", id = id })
+  elseif self._withdrawn[uuid] and not self._active_turn_cb then
+    -- The withdrawal did not work, but the user has already cancelled this.
+    self:_send_control({ subtype = "interrupt" })
+  end
+  self._withdrawn[uuid] = nil
 end
 
 function ClaudeDriver:stop()

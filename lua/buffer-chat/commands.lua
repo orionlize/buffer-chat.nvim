@@ -401,6 +401,29 @@ function M.register_buffer(buf)
     view:open_tool_output_at_cursor()
   end, { desc = "Open full untruncated output for the tool block at cursor" })
 
+  local function complete_first_provider(lead, cmdline)
+    if cmdline:match("^%S+%s+%S*$") then
+      return complete_providers(lead)
+    end
+    return {}
+  end
+
+  vim.api.nvim_buf_create_user_command(buf, "BufferChatHandoff", function(opts)
+    require("buffer-chat.relay").handoff(opts.args)
+  end, {
+    nargs = "*",
+    complete = complete_first_provider,
+    desc = "Draft a prompt for a new chat from this one (:BufferChatHandoff [provider] <goal>)",
+  })
+
+  vim.api.nvim_buf_create_user_command(buf, "BufferChatReview", function(opts)
+    require("buffer-chat.relay").review(opts.args)
+  end, {
+    nargs = "*",
+    complete = complete_first_provider,
+    desc = "Have another provider review the last answer (:BufferChatReview [provider] [focus])",
+  })
+
   vim.api.nvim_buf_create_user_command(buf, "BufferChatRef", insert_ref, {
     range = true,
     desc = "Insert @path or @path:L1-L2 reference into the active buffer-chat prompt",

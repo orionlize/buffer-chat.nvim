@@ -30,6 +30,7 @@ local M = {}
 ---@field respond? fun(option?: table)
 ---@field level? "info"|"warn"|"error"
 ---@field tag? string
+---@field steer? "waiting"|"applied"|"dropped" set on messages sent while a turn was running
 ---@field parent_id? string
 ---@field is_question? boolean
 ---@field is_elicitation? boolean
@@ -174,6 +175,7 @@ function M.new(provider_name, provider_cfg, opts)
       if self.state ~= "stopped" then
         self:_resolve_all_permissions_cancelled()
         self:_finalize_open_tools("cancelled")
+        self:_settle_steers("dropped")
         self._turn_active = false
         self._started = false
         if self._closing_on_error then
@@ -214,7 +216,7 @@ end
 function Session:_has_running_tool()
   for i = #self.blocks, 1, -1 do
     local blk = self.blocks[i]
-    if blk.kind == "user" then
+    if blk.kind == "user" and not blk.steer then
       break
     end
     if blk.kind == "tool_call" and is_running_status(blk.status) then
@@ -245,17 +247,61 @@ function Session:_next_block_id()
   return "blk_" .. tostring(self._block_seq)
 end
 
+---Index of the last block that is not a mid-turn message still waiting for the agent.
+---@return integer
+function Session:tail_index()
+  local i = #self.blocks
+  while i > 0 and self.blocks[i].steer == "waiting" do
+    i = i - 1
+  end
+  return i
+end
+
+---@return buffer_chat.Block?
+function Session:_tail_block()
+  return self.blocks[self:tail_index()]
+end
+
+---Waiting messages stay below the output produced before the agent saw them.
+---@param blk buffer_chat.Block
+function Session:_append_block(blk)
+  table.insert(self.blocks, self:tail_index() + 1, blk)
+end
+
+---@param id string
+function Session:_apply_steer(id)
+  for i, blk in ipairs(self.blocks) do
+    if blk.id == id and blk.steer == "waiting" then
+      table.remove(self.blocks, i)
+      blk.steer = "applied"
+      self:_append_block(blk)
+      if self._turn_active and #self.pending_permissions == 0 and self.state == "streaming" then
+        self:_set_state("thinking")
+      end
+      self:_emit("prompt")
+      return
+    end
+  end
+end
+
+---@param outcome "applied"|"dropped"
+function Session:_settle_steers(outcome)
+  for i = self:tail_index() + 1, #self.blocks do
+    self.blocks[i].steer = outcome
+  end
+end
+
 ---@param level "info"|"warn"|"error"
 ---@param text string
 ---@param tag? string
 function Session:add_notice(level, text, tag)
-  self.blocks[#self.blocks + 1] = {
+  self:_append_block({
     id = self:_next_block_id(),
     kind = "notice",
     level = level,
     text = text,
     tag = tag,
-  }
+  })
   self:_emit("notice")
 end
 
@@ -341,8 +387,9 @@ function Session:start(load_session_id)
 end
 
 ---@param text string
+---@param on_done? fun(err?: any, res?: table) called once when the turn ends
 ---@return boolean, string?
-function Session:send_prompt(text)
+function Session:send_prompt(text, on_done)
   local trimmed = vim.trim(text or "")
   if trimmed == "" then
     return false, "prompt is empty"
@@ -372,6 +419,8 @@ function Session:send_prompt(text)
   local turn_start_idx = #self.blocks
   self.driver:send_prompt(trimmed, function(err, res)
     self._turn_active = false
+    local reason = type(res) == "table" and res.stop_reason or nil
+    self:_settle_steers((err or reason == "cancelled" or reason == "interrupted") and "dropped" or "applied")
     self._turn_plan_block = nil
     self:_resolve_all_permissions_cancelled()
     if self.state ~= "stopped" and self.state ~= "error" then
@@ -380,7 +429,7 @@ function Session:send_prompt(text)
     if err then
       self:_finalize_open_tools("failed", turn_start_idx)
       local err_msg = type(err) == "table" and tostring(err.message or err) or tostring(err)
-      local last = self.blocks[#self.blocks]
+      local last = self:_tail_block()
       local dup_streamed = #self.blocks > turn_start_idx
         and last
         and last.kind == "assistant"
@@ -401,8 +450,50 @@ function Session:send_prompt(text)
       self:add_notice("info", "Turn stopped: " .. tostring(res.stop_reason))
     end
     self:_emit("turn_end")
+    if on_done then
+      on_done(err, res)
+    end
   end)
 
+  return true
+end
+
+---Send a message to the turn that is already running. The agent sees it at its next step.
+---@param text string
+---@return boolean, string?
+function Session:steer(text)
+  local trimmed = vim.trim(text or "")
+  if trimmed == "" then
+    return false, "prompt is empty"
+  end
+  if not self._turn_active then
+    return false, "no turn is running"
+  end
+  if self.state == "cancelling" then
+    return false, "turn is being cancelled"
+  end
+  local driver = self.driver
+  if not driver or type(driver.can_steer) ~= "function" or not driver:can_steer() then
+    return false, "turn already in progress (press cancel first)"
+  end
+  if trimmed:match("^/[%w_:%-]+$") or trimmed:match("^/[%w_:%-]+%s") then
+    return false, "slash commands cannot be sent while a turn is running"
+  end
+
+  local blk = {
+    id = self:_next_block_id(),
+    kind = "user",
+    text = trimmed,
+    replayed = false,
+    steer = "waiting",
+  }
+  local ok, err = driver:steer(trimmed, blk.id)
+  if not ok then
+    return false, err or "failed to send message"
+  end
+  self.input_history[#self.input_history + 1] = trimmed
+  self.blocks[#self.blocks + 1] = blk
+  self:_emit("prompt")
   return true
 end
 
@@ -421,6 +512,7 @@ function Session:stop()
   end
   self:_resolve_all_permissions_cancelled()
   self:_finalize_open_tools("cancelled")
+  self:_settle_steers("dropped")
   self._turn_active = false
   self._started = false
   self:_set_state("stopped")
@@ -453,16 +545,16 @@ function Session:_on_event(event)
   elseif etype == "assistant_delta" then
     local text = event.text or ""
     if text ~= "" then
-      local last = self.blocks[#self.blocks]
+      local last = self:_tail_block()
       if last and last.kind == "assistant" and last.parent_id == event.parent_id then
         last.text = (last.text or "") .. text
       else
-        self.blocks[#self.blocks + 1] = {
+        self:_append_block({
           id = self:_next_block_id(),
           kind = "assistant",
           text = text,
           parent_id = event.parent_id,
-        }
+        })
       end
       if #self.pending_permissions == 0 and self._turn_active then
         self:_set_state("streaming")
@@ -472,17 +564,17 @@ function Session:_on_event(event)
   elseif etype == "thought_delta" then
     local text = event.text or ""
     if text ~= "" then
-      local last = self.blocks[#self.blocks]
+      local last = self:_tail_block()
       if last and last.kind == "thought" and last.parent_id == event.parent_id then
         last.text = (last.text or "") .. text
       else
-        self.blocks[#self.blocks + 1] = {
+        self:_append_block({
           id = self:_next_block_id(),
           kind = "thought",
           text = text,
           expanded = config.options.expand_thoughts,
           parent_id = event.parent_id,
-        }
+        })
       end
       if #self.pending_permissions == 0 and self._turn_active and (self.state == "idle" or self.state == "streaming") then
         self:_set_state("thinking")
@@ -492,14 +584,16 @@ function Session:_on_event(event)
   elseif etype == "user" then
     local text = event.text or ""
     if text ~= "" then
-      self.blocks[#self.blocks + 1] = {
+      self:_append_block({
         id = self:_next_block_id(),
         kind = "user",
         text = text,
         replayed = event.replayed == true,
-      }
+      })
       self:_emit("stream")
     end
+  elseif etype == "steer_applied" then
+    self:_apply_steer(event.id)
   elseif etype == "tool_call" then
     self:_upsert_tool_call(event)
   elseif etype == "plan" then
@@ -513,7 +607,7 @@ function Session:_on_event(event)
         entries = entries,
       }
       self._turn_plan_block = blk
-      self.blocks[#self.blocks + 1] = blk
+      self:_append_block(blk)
     end
     self:_emit("plan")
   elseif etype == "permission" then
@@ -530,7 +624,7 @@ function Session:_on_event(event)
       self._pre_perm_state = self.state
     end
     self.pending_permissions[#self.pending_permissions + 1] = blk
-    self.blocks[#self.blocks + 1] = blk
+    self:_append_block(blk)
     self:_set_state("permission")
     self:_emit("permission")
     if self._on_permission then
@@ -558,7 +652,7 @@ function Session:_on_event(event)
       self._pre_perm_state = self.state
     end
     self.pending_permissions[#self.pending_permissions + 1] = blk
-    self.blocks[#self.blocks + 1] = blk
+    self:_append_block(blk)
     self:_set_state("permission")
     self:_emit("permission")
     if self._on_permission then
@@ -649,7 +743,7 @@ function Session:_upsert_tool_call(update)
       expanded = config.options.expand_tools,
     }
     self._tool_blocks[tc_id] = blk
-    self.blocks[#self.blocks + 1] = blk
+    self:_append_block(blk)
   else
     local status_changed = (update.status ~= nil and update.status ~= blk.status)
     if update.title ~= nil then
