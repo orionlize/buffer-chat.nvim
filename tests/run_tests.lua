@@ -3308,6 +3308,28 @@ run_test("messages sent mid-turn reach the agent and the turn ends once", functi
     vim.api.nvim_buf_delete(v.buf, { force = true })
   end
 
+  -- agy refuses messages for a moment after an answer; they are sent again, even past the end of the turn.
+  local rv, rends = hold("mock_agy", "TRIGGER_HOLD")
+  type_and_send(rv, "REFUSE_TWICE")
+  wait_for(function() return not rv.session:is_busy() end, 5000, "refused message delivered")
+  assert_true(
+    vim.deep_equal(kinds(rv), { "user:TRIGGER_HOLD", "assistant:Wor", "user:REFUSE_TWICE", "assistant:Got REFUSE_TWICE" }),
+    vim.inspect(kinds(rv))
+  )
+  assert_true(#rends == 1 and not rends[1].err and rv.session.blocks[3].steer == "applied", vim.inspect(rends))
+  vim.api.nvim_buf_delete(rv.buf, { force = true })
+
+  rv, rends = hold("mock_agy", "TRIGGER_HOLD")
+  type_and_send(rv, "REFUSE_ALWAYS")
+  vim.wait(250)
+  assert_true(rv.session:is_busy() and rv.session.blocks[3].steer == "waiting", "refused message should keep waiting")
+  rv.session:cancel()
+  wait_for(function() return not rv.session:is_busy() end, 2000, "cancel while refused")
+  vim.wait(250)
+  assert_true(#rends == 1 and rends[1].res.stop_reason == "cancelled", vim.inspect(rends))
+  assert_true(rv.session.blocks[3].steer == "dropped", "refused message should be marked as not applied")
+  vim.api.nvim_buf_delete(rv.buf, { force = true })
+
   -- Without the echo flag, the message is refused and kept in the prompt.
   local v = hold("mock_claude", "HOLD_MERGE")
   type_and_send(v, "extra")

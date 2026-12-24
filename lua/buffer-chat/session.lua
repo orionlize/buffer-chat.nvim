@@ -275,13 +275,14 @@ function Session:_append_block(blk)
 end
 
 ---@param id string
-function Session:_apply_steer(id)
+---@param outcome "applied"|"dropped"
+function Session:_finish_steer(id, outcome)
   for i, blk in ipairs(self.blocks) do
     if blk.id == id and blk.steer == "waiting" then
       table.remove(self.blocks, i)
-      blk.steer = "applied"
+      blk.steer = outcome
       self:_append_block(blk)
-      if self._turn_active and #self.pending_permissions == 0 and self.state == "streaming" then
+      if outcome == "applied" and self._turn_active and #self.pending_permissions == 0 and self.state == "streaming" then
         self:_set_state("thinking")
       end
       self:_emit("prompt")
@@ -609,7 +610,9 @@ function Session:_on_event(event)
       self:_emit("stream")
     end
   elseif etype == "steer_applied" then
-    self:_apply_steer(event.id)
+    self:_finish_steer(event.id, "applied")
+  elseif etype == "steer_dropped" then
+    self:_finish_steer(event.id, "dropped")
   elseif etype == "tool_call" then
     self:_upsert_tool_call(event)
   elseif etype == "plan" then

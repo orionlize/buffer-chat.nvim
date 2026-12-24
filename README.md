@@ -105,7 +105,7 @@ When a turn ends in a chat that is not visible, you get a notification. Set `not
 
 ### Review permissions
 
-Without a provider argument, `:BufferChatReview` uses `opts.review_provider` (default `"claude"`), even when the current chat uses the same provider; the review always runs in a new session. Set it to `false` to choose among the other available providers each time. Reviewers are told not to change files, and start in a restricted mode: `codex` in `read-only`, `claude` in `manual`, and `agy` in `default`. The last two ask before editing unless your own CLI permission settings already allow it.
+Without a provider argument, `:BufferChatReview` uses `opts.review_provider` (default `"claude"`), even when the current chat uses the same provider; the review always runs in a new session. Set it to `false` to choose among the other available providers each time. Reviewers are told not to change files, and start in a restricted mode: `codex` in `read-only`, `claude` in `manual`, and `agy` in `default`. `claude` asks before editing unless your own permission settings already allow it. `agy` edits most files without asking even in `default` mode; to be asked, add `"ask": ["write_file(*)"]` under `permissions` in `~/.gemini/antigravity-cli/settings.json`. This applies to all your `agy` sessions.
 
 ## Completion (`blink.cmp`)
 

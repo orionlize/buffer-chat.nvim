@@ -7,6 +7,9 @@ local PROTOCOL_VERSION = 1
 
 local DEFAULT_MODE = "auto"
 
+local STEER_RETRY_MS = 100
+local STEER_MAX_TRIES = 100
+
 local DEFAULT_MODES = {
   { id = "default", name = "Default", description = "Ask before edits and commands, per your permission settings." },
   { id = "accept-edits", name = "Accept edits", description = "Approve file edits in the workspace without asking." },
@@ -1041,6 +1044,9 @@ function M.new(opts)
     _turn_cb = nil,
     _open_prompts = 0,
     _steer_ids = {},
+    _refused_steers = {},
+    _open_requests = 0,
+    _cancelling = false,
     _last_chunk = nil,
   }, AgyDriver)
 end
@@ -1508,7 +1514,15 @@ function AgyDriver:_client_handlers()
       self:_on_notification(method, params)
     end,
     on_request = function(method, params, respond)
-      self:_on_request(method, params, respond)
+      self._open_requests = self._open_requests + 1
+      local answered = false
+      self:_on_request(method, params, function(result, err)
+        if not answered then
+          answered = true
+          self._open_requests = math.max(0, self._open_requests - 1)
+        end
+        respond(result, err)
+      end)
     end,
     on_stderr = function(line)
       if self._opts.on_stderr then
@@ -1654,14 +1668,47 @@ function AgyDriver:send_prompt(text, cb)
   self._turn_cb = cb
   self._open_prompts = 0
   self._steer_ids = {}
+  self._refused_steers = {}
+  self._open_requests = 0
+  self._cancelling = false
   self._last_chunk = nil
   self:_request_prompt(text)
+end
+
+---@param err any
+---@return boolean
+local function is_waiting_for_answer(err)
+  local msg = type(err) == "table" and err.message or err
+  return type(msg) == "string" and msg:find("waiting for a permission or question answer", 1, true) ~= nil
+end
+
+---The CLI needs a moment to take in an answer and refuses messages until then.
+---The refused message still counts as open, so it also goes out if the turn has ended meanwhile.
+---@param steer { id: string, text: string, tries: integer }
+function AgyDriver:_retry_steer(steer)
+  local turn_cb = self._turn_cb
+  self._refused_steers[steer.id] = steer
+  local function resend()
+    if self._turn_cb ~= turn_cb or self._refused_steers[steer.id] ~= steer or not self:is_running() then
+      return
+    end
+    if self._open_requests > 0 then
+      vim.defer_fn(resend, STEER_RETRY_MS)
+      return
+    end
+    self._refused_steers[steer.id] = nil
+    self._open_prompts = self._open_prompts - 1
+    self._steer_ids[#self._steer_ids + 1] = steer.id
+    self:_request_prompt(steer.text, steer)
+  end
+  vim.defer_fn(resend, STEER_RETRY_MS)
 end
 
 ---A mid-turn prompt makes the CLI answer the earlier request at once while work goes on,
 ---so the turn ends only when no request is left open.
 ---@param text string
-function AgyDriver:_request_prompt(text)
+---@param steer? { id: string, text: string, tries: integer }
+function AgyDriver:_request_prompt(text, steer)
   local turn_cb = self._turn_cb
   self._open_prompts = self._open_prompts + 1
   self._client:request("session/prompt", {
@@ -1673,6 +1720,17 @@ function AgyDriver:_request_prompt(text)
     if self._turn_cb ~= turn_cb or not turn_cb then
       return
     end
+    if err and steer then
+      self._steer_ids = vim.tbl_filter(function(id)
+        return id ~= steer.id
+      end, self._steer_ids)
+      steer.tries = steer.tries + 1
+      if is_waiting_for_answer(err) and not self._cancelling and steer.tries < STEER_MAX_TRIES then
+        self:_retry_steer(steer)
+        return
+      end
+      self:_emit({ type = "steer_dropped", id = steer.id })
+    end
     self._open_prompts = self._open_prompts - 1
     if not err and type(res) == "table" then
       local usage_ev = normalize_usage(res.usage, res)
@@ -1681,13 +1739,17 @@ function AgyDriver:_request_prompt(text)
       end
     end
     if self._open_prompts > 0 then
-      if err and not self._stopping then
+      if err and not self._stopping and not self._cancelling then
         self:_emit({ type = "notice", level = "error", text = "Prompt failed: " .. tostring(err.message or err) })
       end
       return
     end
     self._turn_cb = nil
     self._steer_ids = {}
+    if err and self._cancelling and is_waiting_for_answer(err) then
+      turn_cb(nil, { stop_reason = "cancelled" })
+      return
+    end
     if err then
       turn_cb(err, nil)
       return
@@ -1712,12 +1774,26 @@ end
 ---@return boolean, string?
 function AgyDriver:steer(text, id)
   self._steer_ids[#self._steer_ids + 1] = id
-  self:_request_prompt(text)
+  self:_request_prompt(text, { id = id, text = text, tries = 0 })
   return true
 end
 
 function AgyDriver:cancel()
   if not self._client or not self._session_id then
+    return
+  end
+  self._cancelling = true
+  local refused = self._refused_steers
+  self._refused_steers = {}
+  for id in pairs(refused) do
+    self._open_prompts = self._open_prompts - 1
+    self:_emit({ type = "steer_dropped", id = id })
+  end
+  -- Only refused messages were left, so the CLI has nothing to cancel and will not report back.
+  local turn_cb = self._turn_cb
+  if next(refused) and self._open_prompts <= 0 and turn_cb then
+    self._turn_cb = nil
+    turn_cb(nil, { stop_reason = "cancelled" })
     return
   end
   self._client:notify("session/cancel", {
