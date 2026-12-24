@@ -17,6 +17,7 @@ function M.resolve(name, cfg, helpers)
     "stream-json",
     "--verbose",
     "--include-partial-messages",
+    "--replay-user-messages",
     "--permission-prompt-tool",
     "stdio",
   }

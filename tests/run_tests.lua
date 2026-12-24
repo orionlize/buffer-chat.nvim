@@ -3140,6 +3140,227 @@ run_test("thinking persists across turn phases and animates thought and tool cal
   vim.api.nvim_buf_delete(v.buf, { force = true })
 end)
 
+run_test("handoff drafts in the source chat and fills the new chat without sending", function()
+  local relay = require("buffer-chat.relay")
+  local p, rest = relay._parse_args("mock_codex run phase 100%")
+  assert_true(p == "mock_codex" and rest == "run phase 100%", "provider should be split from goal")
+  p, rest = relay._parse_args("run phase one")
+  assert_true(p == nil and rest == "run phase one", "goal without provider should stay whole")
+  assert_true(relay._extract_draft("Sure:\n<handoff>\nDo X\n</handoff>\nok") == "Do X", "draft tags should be stripped")
+  assert_true(relay._extract_draft("Do X") == "Do X", "untagged draft should be kept")
+
+  local src = bc.open({ provider = "mock_claude" })
+  wait_for(function() return src.session.state == "idle" end, 5000, "source ready")
+  vim.cmd("BufferChatHandoff mock_codex too early")
+  assert_true(vim.api.nvim_get_current_buf() == src.buf, "handoff needs an answer first")
+  src.session:send_prompt("hello")
+  wait_for(function() return not src.session:is_busy() end, 5000, "source answered")
+
+  vim.cmd("BufferChatHandoff mock_codex run phase 100%")
+  local dst = require("buffer-chat.view").get(vim.api.nvim_get_current_buf())
+  assert_true(dst and dst ~= src and dst.session.provider_name == "mock_codex", "new chat should open")
+  assert_true(dst.session.cwd == src.session.cwd, "handoff should keep cwd")
+  wait_for(function() return dst:get_prompt_text() == "Claude reply done!" end, 5000, "draft in prompt")
+  wait_for(function() return dst.session.state == "idle" end, 5000, "target ready")
+  assert_true(buf_text(src.buf):find("run phase 100%", 1, true) ~= nil, "goal should be in the source request")
+  for _, blk in ipairs(dst.session.blocks) do
+    assert_true(blk.kind ~= "user", "draft must not be sent automatically")
+  end
+  vim.api.nvim_buf_delete(dst.buf, { force = true })
+
+  -- Without a provider, the source chat's provider is used, not default_provider.
+  vim.api.nvim_set_current_buf(src.buf)
+  vim.cmd("BufferChatHandoff keep going")
+  local same = require("buffer-chat.view").get(vim.api.nvim_get_current_buf())
+  assert_true(same ~= src and same.session.provider_name == "mock_claude", "handoff should default to the source provider")
+  wait_for(function() return same:get_prompt_text() == "Claude reply done!" end, 5000, "same-provider draft")
+  vim.api.nvim_buf_delete(same.buf, { force = true })
+
+  -- Failed turn: nothing is inserted.
+  vim.api.nvim_set_current_buf(src.buf)
+  local orig = src.session.driver.send_prompt
+  src.session.driver.send_prompt = function(_, _, cb) cb({ message = "boom" }, nil) end
+  vim.cmd("BufferChatHandoff mock_codex go")
+  src.session.driver.send_prompt = orig
+  local failed_dst = require("buffer-chat.view").get(vim.api.nvim_get_current_buf())
+  assert_true(failed_dst:get_prompt_text() == "", "failed handoff must not insert text")
+  if failed_dst ~= src then
+    vim.api.nvim_buf_delete(failed_dst.buf, { force = true })
+  end
+  vim.api.nvim_buf_delete(src.buf, { force = true })
+end)
+
+run_test("review sends the last exchange to a restricted reviewer", function()
+  local config = require("buffer-chat.config")
+  local views = require("buffer-chat.view")
+  assert_true(config.defaults.review_provider == "claude", "claude should review by default")
+  local default_reviewer = config.options.review_provider
+  local modes = { mock_codex = "read-only", mock_claude = "manual", mock_agy = "default" }
+  for provider, mode in pairs(modes) do
+    -- Looser user settings must not win over the review mode.
+    config.options.providers.mock_codex.sandbox = "danger-full-access"
+    config.options.providers.mock_codex.approval_policy = "never"
+    local src = bc.open({ provider = "mock_claude" })
+    wait_for(function() return src.session.state == "idle" end, 5000, "source ready")
+    src.session:send_prompt("original request")
+    wait_for(function() return not src.session:is_busy() end, 5000, "source answered")
+    config.options.review_provider = provider
+    vim.cmd("BufferChatReview check races")
+    config.options.review_provider = default_reviewer
+    local dst = views.get(vim.api.nvim_get_current_buf())
+    assert_true(dst ~= src and dst.session.provider_name == provider, "reviewer should open: " .. provider)
+    local cfg = dst._resolved.provider_cfg
+    assert_true((cfg.initial_mode or cfg.permission_mode or cfg.mode) == mode, "review mode for " .. provider)
+    if provider == "mock_codex" then
+      local d = dst.session.driver
+      assert_true(d._sandbox == "read-only" and d._approval_policy == "on-request", "codex review must stay read-only")
+    end
+    config.options.providers.mock_codex.sandbox = nil
+    config.options.providers.mock_codex.approval_policy = nil
+    wait_for(function()
+      return #dst.session.input_history == 1 and not dst.session:is_busy()
+    end, 5000, "review sent by " .. provider)
+    local sent = dst.session.input_history[1]
+    for _, want in ipairs({ "Focus on: check races", "> original request", "> Claude reply done!" }) do
+      assert_true(sent:find(want, 1, true) ~= nil, "review prompt should contain " .. want)
+    end
+    assert_true(dst:get_prompt_text() == "", "prompt should be cleared after sending")
+    assert_true(config.options.providers[provider].initial_mode == nil, "user config must not change")
+    vim.api.nvim_buf_delete(dst.buf, { force = true })
+
+    -- false asks, and an explicit provider wins over the configured one.
+    vim.api.nvim_set_current_buf(src.buf)
+    local orig_select, asked = vim.ui.select, nil
+    vim.ui.select = function(items) asked = items end
+    config.options.review_provider = false
+    vim.cmd("BufferChatReview")
+    vim.ui.select = orig_select
+    config.options.review_provider = default_reviewer
+    assert_true(asked and not vim.tbl_contains(asked, "mock_claude"), "false should ask among other providers")
+    vim.cmd("BufferChatReview " .. provider)
+    local named = views.get(vim.api.nvim_get_current_buf())
+    assert_true(named ~= src and named.session.provider_name == provider, "named provider should win")
+    vim.api.nvim_buf_delete(named.buf, { force = true })
+    vim.api.nvim_buf_delete(src.buf, { force = true })
+  end
+end)
+
+run_test("messages sent mid-turn reach the agent and the turn ends once", function()
+  local config = require("buffer-chat.config")
+  config.options.providers.mock_claude_steer = {
+    adapter = "claude",
+    cmd = { "python3", "-u", mock_cli, "claude", "--replay-user-messages" },
+  }
+  local function hold(provider, trigger)
+    local v = bc.open({ provider = provider })
+    wait_for(function() return v.session.state == "idle" end, 5000, provider .. " ready")
+    local ends = {}
+    assert_true(v.session:send_prompt(trigger, function(err, res) ends[#ends + 1] = { err = err, res = res } end), "hold sent")
+    wait_for(function() return buf_text(v.buf):find("Wor", 1, true) ~= nil end, 5000, "partial text")
+    return v, ends
+  end
+  local function type_and_send(v, text)
+    v:append_prompt_text(text)
+    v:submit()
+  end
+  local function kinds(v)
+    return vim.tbl_map(function(b) return b.kind .. ":" .. (b.text or "") end, v.session.blocks)
+  end
+
+  for _, case in ipairs({
+    { "mock_claude_steer", "HOLD_MERGE" },
+    { "mock_claude_steer", "HOLD_SEPARATE" },
+    { "mock_agy", "TRIGGER_HOLD" },
+  }) do
+    local v, ends = hold(case[1], case[2])
+    type_and_send(v, "/compact")
+    assert_true(v:get_prompt_text() == "/compact", "slash command must stay in the prompt")
+    v:clear_prompt()
+    type_and_send(v, "extra")
+    assert_true(v:get_prompt_text() == "", "sent message should leave the prompt")
+    assert_true(v.session.blocks[#v.session.blocks].steer == "waiting", "message should wait first")
+    assert_true(buf_text(v.buf):find("## You (mid-turn, waiting)", 1, true) ~= nil, "waiting label")
+    wait_for(function() return not v.session:is_busy() end, 5000, case[2] .. " finished")
+    vim.wait(150)
+    local want = { "user:" .. case[2], "assistant:Working.", "user:extra", "assistant:Got extra" }
+    assert_true(vim.deep_equal(kinds(v), want), case[2] .. " order: " .. vim.inspect(kinds(v)))
+    assert_true(#ends == 1 and not ends[1].err, "turn must end exactly once")
+    assert_true(v.session.blocks[3].steer == "applied" and v.session.state == "idle", "message should be applied")
+    vim.api.nvim_buf_delete(v.buf, { force = true })
+  end
+
+  for _, case in ipairs({
+    { "mock_claude_steer", "HOLD_QUEUE", "extra" },
+    { "mock_claude_steer", "HOLD_BETWEEN", "extra" },
+    { "mock_agy", "TRIGGER_HOLD", "STEER_CANCEL" },
+  }) do
+    local v, ends = hold(case[1], case[2])
+    type_and_send(v, case[3])
+    vim.wait(150)
+    assert_true(v.session:is_busy(), case[2] .. " should still be running")
+    v.session:cancel()
+    assert_true(not v.session:steer("late"), "no message while cancelling")
+    wait_for(function() return not v.session:is_busy() end, 5000, case[2] .. " cancelled")
+    assert_true(#ends == 1 and ends[1].res.stop_reason == "cancelled", "cancel must end the turn once")
+    assert_true(buf_text(v.buf):find("## You (mid-turn, not applied)", 1, true) ~= nil, "dropped label")
+    vim.api.nvim_buf_delete(v.buf, { force = true })
+  end
+
+  -- Without the echo flag, the message is refused and kept in the prompt.
+  local v = hold("mock_claude", "HOLD_MERGE")
+  type_and_send(v, "extra")
+  assert_true(v:get_prompt_text() == "extra", "refused message should stay in the prompt")
+  vim.api.nvim_buf_delete(v.buf, { force = true })
+end)
+
+run_test("claude resume shows CLI tags as readable text", function()
+  local claude = require("buffer-chat.drivers.claude")
+  local old_home = vim.env.HOME
+  local home = vim.fn.tempname()
+  local dir = home .. "/.claude/projects/-tmp-tagged"
+  vim.fn.mkdir(dir, "p")
+  local function user(content, meta)
+    return vim.json.encode({ type = "user", isMeta = meta, message = { role = "user", content = content } })
+  end
+  local function note(status, summary)
+    return "<task-notification>\n<task-id>x1</task-id>\n<status>" .. status .. "</status>\n<summary>"
+      .. summary .. "</summary>\n<note>internal</note>\n</task-notification>"
+  end
+  local pasted = "<div>my own markup</div>\n<task-id>keep</task-id>"
+  vim.fn.writefile({
+    user("<local-command-caveat>hidden</local-command-caveat>", true),
+    user({ { type = "text", text = note("stopped", "Shell &lt;a&gt; stopped") } }),
+    user(note("failed", "Build broke")),
+    user("<command-name>/model</command-name>\n  <command-message>model</command-message>\n  <command-args>opus</command-args>"),
+    user("<local-command-stdout>Model set</local-command-stdout>"),
+    user("<system-reminder>secret</system-reminder>\nreal question"),
+    user(pasted),
+  }, dir .. "/sess.jsonl")
+
+  local events, sessions = {}, nil
+  local ok, err = pcall(function()
+    vim.env.HOME = home
+    local drv = claude.new({ cwd = "/tmp/tagged", cmd = { "true" }, on_event = function() end })
+    drv._emit = function(_, ev) events[#events + 1] = (ev.level or ev.type) .. ":" .. ev.text end
+    drv:_replay_transcript("sess")
+    claude.list_sessions({}, "/tmp/tagged", function(a, b) sessions = type(a) == "table" and a or b end)
+    wait_for(function() return sessions ~= nil end, 2000, "session list")
+  end)
+  vim.env.HOME = old_home
+  vim.fn.delete(home, "rf")
+  assert_true(ok, tostring(err))
+  local want = {
+    "info:Task update: Shell <a> stopped",
+    "error:Task update: Build broke",
+    "user:/model opus",
+    "info:Model set",
+    "user:real question",
+    "user:" .. pasted,
+  }
+  assert_true(vim.deep_equal(events, want), "replayed events: " .. vim.inspect(events))
+  assert_true(vim.inspect(sessions):find('"/model opus"', 1, true) ~= nil, "title: " .. vim.inspect(sessions))
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")

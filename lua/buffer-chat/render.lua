@@ -464,10 +464,14 @@ function M.build_transcript(session)
 
   local last_user_idx = 0
   for i = #session.blocks, 1, -1 do
-    if session.blocks[i].kind == "user" then
+    if session.blocks[i].kind == "user" and not session.blocks[i].steer then
       last_user_idx = i
       break
     end
+  end
+  local tail_idx = #session.blocks
+  while tail_idx > 0 and session.blocks[tail_idx].steer == "waiting" do
+    tail_idx = tail_idx - 1
   end
   local has_running_tool = false
   if session_active then
@@ -532,7 +536,12 @@ function M.build_transcript(session)
         start_row = #lines
       end
       local hdr_row = #lines
-      lines[#lines + 1] = "## You"
+      local steer_label = ({
+        waiting = " (mid-turn, waiting)",
+        applied = " (mid-turn)",
+        dropped = " (mid-turn, not applied)",
+      })[blk.steer]
+      lines[#lines + 1] = "## You" .. (steer_label or "")
       hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "BufferChatRoleUser" }
       push_text(lines, blk.text or "", true)
     elseif blk.kind == "assistant" or blk.kind == "thought" or blk.kind == "tool_call" or blk.kind == "plan" then
@@ -554,7 +563,7 @@ function M.build_transcript(session)
       elseif blk.kind == "thought" then
         local tlines = util.split_lines(blk.text or "")
         local hdr_row = #lines
-        local is_active_thought = (blk_idx == #session.blocks) and (session.state == "thinking")
+        local is_active_thought = (blk_idx == tail_idx) and (session.state == "thinking")
         local arrow = blk.expanded and "▾" or "▸"
         local prefix = arrow .. " "
         local label = string.format("Thought (%d lines)", #tlines)

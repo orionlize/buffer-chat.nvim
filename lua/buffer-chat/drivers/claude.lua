@@ -57,6 +57,7 @@ local function build_cmd(cfg, resume_session_id)
       "stream-json",
       "--verbose",
       "--include-partial-messages",
+      "--replay-user-messages",
       "--permission-prompt-tool",
       "stdio",
     }
@@ -300,6 +301,86 @@ local function candidate_project_dirs(cwd)
   return { base .. b, base .. a }
 end
 
+---Tags the CLI wraps around its own entries in the transcript.
+local CLI_TAGS = {
+  ["task-notification"] = true,
+  ["command-name"] = true,
+  ["command-message"] = true,
+  ["command-args"] = true,
+  ["local-command-caveat"] = true,
+  ["local-command-stdout"] = true,
+  ["local-command-stderr"] = true,
+  ["bash-input"] = true,
+  ["bash-stdout"] = true,
+  ["bash-stderr"] = true,
+  ["system-reminder"] = true,
+}
+
+---Turn a stored user text into readable events. Only leading CLI tags are
+---interpreted, so markup the user typed is kept as is.
+---@param text string
+---@return table[]
+local function user_text_events(text)
+  local events = {}
+  local command, args = nil, nil
+  local rest = text
+  while true do
+    local tag, body_start = rest:match("^%s*<([%l%-]+)>()")
+    if not tag or not CLI_TAGS[tag] then
+      break
+    end
+    local close_start, close_end = rest:find("</" .. tag .. ">", body_start, true)
+    if not close_start then
+      break
+    end
+    local body = vim.trim(rest:sub(body_start, close_start - 1))
+    rest = rest:sub(close_end + 1)
+    if tag == "task-notification" then
+      local status = vim.trim(body:match("<status>(.-)</status>") or "")
+      local summary = vim.trim(body:match("<summary>(.-)</summary>") or "")
+      summary = summary:gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&amp;", "&")
+      if summary == "" then
+        summary = status ~= "" and status or "done"
+      end
+      events[#events + 1] = {
+        type = "notice",
+        level = status == "failed" and "error" or "info",
+        text = "Task update: " .. summary,
+      }
+    elseif tag == "command-name" then
+      command = body
+    elseif tag == "command-args" then
+      args = body
+    elseif tag == "bash-input" and body ~= "" then
+      events[#events + 1] = { type = "user", text = "! " .. body, replayed = true }
+    elseif (tag:find("stdout", 1, true) or tag:find("stderr", 1, true)) and body ~= "" then
+      events[#events + 1] = { type = "notice", level = "info", text = body }
+    end
+  end
+  if command and command ~= "" then
+    local line = (args and args ~= "") and (command .. " " .. args) or command
+    table.insert(events, 1, { type = "user", text = line, replayed = true })
+  end
+  if rest:find("%S") then
+    if rest ~= text then
+      rest = vim.trim(rest)
+    end
+    events[#events + 1] = { type = "user", text = rest, replayed = true }
+  end
+  return events
+end
+
+---@param text string
+---@return string?
+local function title_from_user_text(text)
+  for _, ev in ipairs(user_text_events(text)) do
+    if ev.type == "user" then
+      return (ev.text:gsub("[\r\n]+", " "):sub(1, 80))
+    end
+  end
+  return nil
+end
+
 ---@param path string
 ---@return string?
 local function extract_session_title(path)
@@ -322,15 +403,17 @@ local function extract_session_title(path)
       elseif obj.type == "custom-title" and type(obj.customTitle) == "string" and obj.customTitle ~= "" then
         title = obj.customTitle
         break
-      elseif not title and obj.type == "user" and type(obj.message) == "table" then
+      elseif not title and obj.type == "user" and obj.isMeta ~= true and type(obj.message) == "table" then
         local c = obj.message.content
         if type(c) == "string" and c ~= "" then
-          title = c:gsub("[\r\n]+", " "):sub(1, 80)
+          title = title_from_user_text(c)
         elseif type(c) == "table" then
           for _, blk in ipairs(c) do
             if type(blk) == "table" and blk.type == "text" and type(blk.text) == "string" and blk.text ~= "" then
-              title = blk.text:gsub("[\r\n]+", " "):sub(1, 80)
-              break
+              title = title_from_user_text(blk.text)
+              if title then
+                break
+              end
             end
           end
         end
@@ -432,6 +515,11 @@ function M.new(opts)
     _ctrl_seq = 0,
     _pending_controls = {},
     _active_turn_cb = nil,
+    _can_steer = false,
+    _steers = {},
+    _withdrawn = {},
+    _cancelling = false,
+    _between_turns = false,
     _stream_blocks = {},
     _msg_streamed_text = false,
     _msg_streamed_thought = false,
@@ -487,6 +575,8 @@ function ClaudeDriver:start(resume_session_id, cb)
   end
   local cmd = build_cmd(self._pcfg, resume_session_id)
   util.log("spawn", cmd)
+  -- Without the echo we could not tell which result ends the turn.
+  self._can_steer = vim.tbl_contains(cmd, "--replay-user-messages")
 
   self._transport = transport_mod.new({
     cmd = cmd,
@@ -590,14 +680,24 @@ function ClaudeDriver:_replay_transcript(session_id)
       if ok and type(obj) == "table" and type(obj.message) == "table" then
         if obj.type == "user" then
           local c = obj.message.content
-          if type(c) == "string" and c ~= "" then
-            self:_emit({ type = "user", text = c, replayed = true })
+          -- Meta entries are context for the model, not something the user said.
+          local show_text = obj.isMeta ~= true
+          if type(c) == "string" then
+            for _, ev in ipairs(show_text and user_text_events(c) or {}) do
+              self:_emit(ev)
+            end
           elseif type(c) == "table" then
             local text_parts = {}
             for _, blk in ipairs(c) do
               if type(blk) == "table" then
-                if blk.type == "text" and type(blk.text) == "string" and blk.text ~= "" then
-                  text_parts[#text_parts + 1] = blk.text
+                if blk.type == "text" and type(blk.text) == "string" and show_text then
+                  for _, ev in ipairs(user_text_events(blk.text)) do
+                    if ev.type == "user" then
+                      text_parts[#text_parts + 1] = ev.text
+                    else
+                      self:_emit(ev)
+                    end
+                  end
                 elseif blk.type == "tool_result" and blk.tool_use_id then
                   self:_emit({
                     type = "tool_call",
@@ -647,6 +747,7 @@ function ClaudeDriver:_fail_pending(msg)
   for _, cb in pairs(ctrls) do
     cb({ message = msg }, nil)
   end
+  self._steers = {}
   local turn_cb = self._active_turn_cb
   self._active_turn_cb = nil
   if turn_cb then
@@ -744,6 +845,10 @@ function ClaudeDriver:_on_line(line)
   end
 
   if mtype == "user" and type(msg.message) == "table" then
+    if msg.isReplay then
+      self:_on_replayed_message(msg.uuid)
+      return
+    end
     self:_handle_user_message(msg.message, parent_id)
     return
   end
@@ -779,11 +884,23 @@ function ClaudeDriver:_on_line(line)
       })
     end
 
-    local cb = self._active_turn_cb
-    self._active_turn_cb = nil
+    -- A queued message the CLI has not picked up yet runs right after this result.
+    local continues = self._active_turn_cb ~= nil and not self._cancelling and next(self._steers) ~= nil
+    local cb = nil
+    if continues then
+      self._between_turns = true
+    else
+      cb = self._active_turn_cb
+      self._active_turn_cb = nil
+      self._steers = {}
+    end
     self._stream_blocks = {}
 
-    if msg.is_error or (msg.subtype and msg.subtype ~= "success") then
+    local failed = msg.is_error or (msg.subtype and msg.subtype ~= "success")
+    if failed and cb and self._cancelling then
+      -- The CLI reports an interrupted tool as an execution error.
+      cb(nil, { stop_reason = "cancelled" })
+    elseif failed then
       local err_msg = nil
       if type(msg.result) == "string" and msg.result ~= "" then
         err_msg = msg.result
@@ -805,6 +922,9 @@ function ClaudeDriver:_on_line(line)
         local reason = msg.stop_reason or "end_turn"
         cb(nil, { stop_reason = reason })
       end
+    end
+    if continues then
+      self._turn_streamed_text = false
     end
     return
   end
@@ -1160,6 +1280,9 @@ function ClaudeDriver:send_prompt(text, cb)
     return
   end
   self._active_turn_cb = cb
+  self._steers = {}
+  self._cancelling = false
+  self._between_turns = false
   self._stream_blocks = {}
   self._msg_streamed_text = false
   self._msg_streamed_thought = false
@@ -1188,7 +1311,68 @@ function ClaudeDriver:cancel()
   if not self._active_turn_cb or not self:is_running() then
     return
   end
+  self._cancelling = true
+  -- An interrupt alone leaves queued messages in place, and the CLI would go on to run them.
+  local turn_cb = self._active_turn_cb
+  for uuid in pairs(self._steers) do
+    self._withdrawn[uuid] = true
+    self:_send_control({ subtype = "cancel_async_message", message_uuid = uuid }, function(err, resp)
+      if err or type(resp) ~= "table" or resp.cancelled ~= true then
+        return
+      end
+      self._withdrawn[uuid] = nil
+      self._steers[uuid] = nil
+      -- Nothing was running, so no further result will arrive to end the turn.
+      if self._between_turns and next(self._steers) == nil and turn_cb and self._active_turn_cb == turn_cb then
+        self._active_turn_cb = nil
+        turn_cb(nil, { stop_reason = "cancelled" })
+      end
+    end)
+  end
   self:_send_control({ subtype = "interrupt" })
+end
+
+---@return boolean
+function ClaudeDriver:can_steer()
+  return self._can_steer and self._active_turn_cb ~= nil and self:is_running()
+end
+
+---@param text string
+---@param id string
+---@return boolean, string?
+function ClaudeDriver:steer(text, id)
+  local hex = assert(vim.uv.random(16)):gsub(".", function(c)
+    return string.format("%02x", c:byte())
+  end)
+  local uuid = string.format("%s-%s-4%s-a%s-%s", hex:sub(1, 8), hex:sub(9, 12), hex:sub(14, 16), hex:sub(18, 20), hex:sub(21, 32))
+  local ok, err = self:_send_json({
+    type = "user",
+    uuid = uuid,
+    session_id = self._session_id,
+    message = { role = "user", content = { { type = "text", text = text } } },
+  })
+  if ok then
+    self._steers[uuid] = id
+  end
+  return ok, err
+end
+
+---The CLI echoes a message when it hands it to the model.
+---@param uuid? string
+function ClaudeDriver:_on_replayed_message(uuid)
+  if not uuid then
+    return
+  end
+  local id = self._steers[uuid]
+  if id then
+    self._steers[uuid] = nil
+    self._between_turns = false
+    self:_emit({ type = "steer_applied", id = id })
+  elseif self._withdrawn[uuid] and not self._active_turn_cb then
+    -- The withdrawal did not work, but the user has already cancelled this.
+    self:_send_control({ subtype = "interrupt" })
+  end
+  self._withdrawn[uuid] = nil
 end
 
 function ClaudeDriver:stop()
