@@ -23,6 +23,7 @@ local hl_autocmd_registered = false
 ---@field end_row integer
 ---@field block_id string
 ---@field collapsible boolean
+---@field anchor_row integer row to jump to
 
 ---@class buffer_chat.AnimTarget
 ---@field row integer
@@ -528,6 +529,7 @@ function M.build_transcript(session)
   local assistant_header_shown = false
   for blk_idx, blk in ipairs(session.blocks) do
     local start_row = #lines
+    local anchor_row = nil
 
     if blk.kind == "user" then
       assistant_header_shown = false
@@ -629,6 +631,7 @@ function M.build_transcript(session)
         end
       elseif blk.kind == "tool_call" then
         local hdr_row = #lines
+        anchor_row = hdr_row
         local arrow = blk.expanded and "▾" or "▸"
         local st = blk.status or "pending"
         local is_active_tool = session_active and (blk_idx > last_user_idx) and is_running_status(st)
@@ -802,7 +805,25 @@ function M.build_transcript(session)
         local title_row = #lines
         push_line(lines, tostring(title))
         add_permission_title_hl(hls, title_row, lines[title_row + 1] or "")
-        if tc.rawInput ~= nil then
+        if blk.changes then
+          local raw = type(tc.rawInput) == "table" and tc.rawInput or {}
+          if type(raw.grantRoot) == "string" and raw.grantRoot ~= "" then
+            push_line(lines, "Also allows writes under: " .. raw.grantRoot)
+          end
+          for _, change in ipairs(blk.changes) do
+            for _, l in
+              ipairs(
+                format_tool_content(
+                  change.items,
+                  config.options.max_tool_output_lines,
+                  config.options.max_tool_output_chars
+                )
+              )
+            do
+              push_line(lines, l)
+            end
+          end
+        elseif tc.rawInput ~= nil then
           local in_str = type(tc.rawInput) == "string" and tc.rawInput or util.pretty_json(tc.rawInput)
           local in_lines, trunc, omitted = util.truncate_text(in_str, 10, 800)
           push_fenced(lines, type(tc.rawInput) == "string" and "text" or "json", in_lines, trunc, omitted)
@@ -831,6 +852,9 @@ function M.build_transcript(session)
         if km.reject then
           act_hints[#act_hints + 1] = km.reject .. " reject"
         end
+        if km.reject_reason then
+          act_hints[#act_hints + 1] = km.reject_reason .. " reject with reason"
+        end
         if km.approve_select then
           act_hints[#act_hints + 1] = km.approve_select .. " select"
         end
@@ -841,6 +865,22 @@ function M.build_transcript(session)
         push_line(lines, string.format("%s Permission: %s — %s", marker, tostring(title), tostring(blk.chosen_label or blk.perm_state)))
         local group = blk.perm_state == "resolved" and "BufferChatToolOk" or "BufferChatMuted"
         hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = group }
+      end
+    elseif blk.kind == "changes" then
+      lines[#lines + 1] = ""
+      start_row = #lines
+      local hint = km.changed_files and (" · " .. km.changed_files .. " list") or ""
+      push_line(lines, string.format("Edited %d file%s%s", #blk.files, #blk.files == 1 and "" or "s", hint))
+      hls[#hls + 1] = { row = start_row, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+      for _, file in ipairs(blk.files) do
+        local row = #lines
+        local counts = file.note or string.format("+%d -%d", file.added, file.removed)
+        local unsaved = file.unsaved and "  (this file has unsaved changes in Neovim)" or ""
+        push_line(lines, "  " .. file.path .. "  " .. counts .. unsaved)
+        hls[#hls + 1] = { row = row, col_start = 2, col_end = 2 + #file.path, hl_group = "BufferChatPath" }
+        if unsaved ~= "" then
+          hls[#hls + 1] = { row = row, col_start = #lines[row + 1] - #unsaved, col_end = #lines[row + 1], hl_group = "BufferChatError" }
+        end
       end
     elseif blk.kind == "notice" then
       local r = #lines
@@ -898,6 +938,7 @@ function M.build_transcript(session)
       end_row = end_row,
       block_id = blk.id,
       collapsible = (blk.kind == "thought" or blk.kind == "tool_call"),
+      anchor_row = anchor_row or start_row,
     }
     prev_kind = blk.kind
   end

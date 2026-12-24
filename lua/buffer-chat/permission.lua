@@ -314,7 +314,37 @@ local function format_permission_prompt(blk)
 end
 
 ---@param session buffer_chat.Session
----@param action "allow_once"|"allow_always"|"reject"|"select"
+---@param blk buffer_chat.Block
+local function reject_with_reason(session, blk)
+  if blk._prompting then
+    return
+  end
+  blk._prompting = true
+  local ok, err = pcall(vim.ui.input, { prompt = "Reject because (empty: no reason): " }, function(text)
+    blk._prompting = false
+    if text == nil then
+      return
+    end
+    if blk.perm_state ~= "pending" then
+      util.notify("the request already ended; your reason was not sent", vim.log.levels.WARN)
+      return
+    end
+    local reason = vim.trim(text)
+    if reason == "" then
+      local opts = blk.options or {}
+      session:resolve_permission(blk, find_option_by_kind(opts, "reject_once") or find_option_by_kind(opts, "reject_always"))
+    else
+      session:reject_permission(blk, reason)
+    end
+  end)
+  if not ok then
+    blk._prompting = false
+    util.notify("failed to open input: " .. tostring(err), vim.log.levels.ERROR)
+  end
+end
+
+---@param session buffer_chat.Session
+---@param action "allow_once"|"allow_always"|"reject"|"reject_reason"|"select"
 function M.respond(session, action)
   local blk = session.pending_permissions[1]
   if not blk then
@@ -323,7 +353,9 @@ function M.respond(session, action)
   end
 
   if blk.is_question then
-    if action == "reject" then
+    if action == "reject_reason" then
+      util.notify("the agent is asking a question; answer or cancel it", vim.log.levels.INFO)
+    elseif action == "reject" then
       session:resolve_permission(blk, nil)
     else
       prompt_questions(session, blk)
@@ -332,7 +364,10 @@ function M.respond(session, action)
   end
 
   local opts = blk.options or {}
-  if action == "allow_once" then
+  if action == "reject_reason" then
+    reject_with_reason(session, blk)
+    return
+  elseif action == "allow_once" then
     local opt = find_option_by_kind(opts, "allow_once")
     if opt then
       session:resolve_permission(blk, opt)
@@ -360,7 +395,9 @@ function M.respond(session, action)
   end
   blk._prompting = true
   local prompt = format_permission_prompt(blk)
-  local ok_sel, sel_err = pcall(vim.ui.select, opts, {
+  local choices = vim.list_extend({}, opts)
+  choices[#choices + 1] = { name = "Reject with reason...", _action = "reject_reason" }
+  local ok_sel, sel_err = pcall(vim.ui.select, choices, {
     prompt = prompt,
     kind = "buffer_chat_permission",
     format_item = function(item)
@@ -369,7 +406,9 @@ function M.respond(session, action)
     end,
   }, function(choice)
     blk._prompting = false
-    if choice then
+    if choice and choice._action == "reject_reason" then
+      reject_with_reason(session, blk)
+    elseif choice then
       session:resolve_permission(blk, choice)
     end
   end)

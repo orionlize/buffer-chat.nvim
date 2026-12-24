@@ -1,3 +1,4 @@
+local changes = require("buffer-chat.changes")
 local completion_blink = require("buffer-chat.completion.blink")
 local config = require("buffer-chat.config")
 local permission = require("buffer-chat.permission")
@@ -40,6 +41,7 @@ local view_seq = 0
 ---@field private _dirty boolean
 ---@field private _closed boolean
 ---@field private _initial_prompt? string
+---@field private _unseen? boolean a turn ended while the chat was not visible
 local View = {}
 View.__index = View
 
@@ -64,6 +66,32 @@ function M.current_or_last()
     end
   end
   return nil
+end
+
+---Go to a chat that needs an answer, or else to one that finished while it was not visible.
+---@return boolean
+function M.goto_waiting()
+  local cur = vim.api.nvim_get_current_buf()
+  local target, target_rank
+  for buf, view in pairs(views_by_buf) do
+    if buf ~= cur and vim.api.nvim_buf_is_valid(buf) then
+      local rank = #view.session.pending_permissions > 0 and 0 or (view._unseen and 1 or nil)
+      if rank and (not target or rank < target_rank or (rank == target_rank and buf < target)) then
+        target, target_rank = buf, rank
+      end
+    end
+  end
+  if not target then
+    util.notify("no other chat is waiting for you", vim.log.levels.INFO)
+    return false
+  end
+  local win = vim.fn.win_findbuf(target)[1]
+  if win then
+    vim.api.nvim_set_current_win(win)
+  elseif not pcall(vim.api.nvim_set_current_buf, target) then
+    vim.cmd("sbuffer " .. target)
+  end
+  return true
 end
 
 ---@param provider_name string
@@ -264,6 +292,23 @@ function View:_maybe_auto_prompt()
   end)
 end
 
+function View:_notify_turn_end()
+  local outcome = self.session.last_outcome
+  if outcome == "cancelled" or vim.fn.bufwinid(self.buf) ~= -1 then
+    return
+  end
+  self._unseen = true
+  if config.options.notify_turn_end == false then
+    return
+  end
+  local title = self.session.title and (" (" .. self.session.title .. ")") or ""
+  local what = outcome == "failed" and " failed" or " finished"
+  util.notify(
+    self.session.provider_name .. title .. what .. ", :BufferChatNext to open it",
+    outcome == "failed" and vim.log.levels.ERROR or vim.log.levels.INFO
+  )
+end
+
 ---@param warm_client? table
 ---@return buffer_chat.Session
 function View:_create_session(warm_client)
@@ -287,6 +332,8 @@ function View:_create_session(warm_client)
         self:render_now()
         if reason == "permission" then
           self:_maybe_auto_prompt()
+        elseif reason == "turn_end" then
+          self:_notify_turn_end()
         elseif reason == "ready" then
           self:_send_initial_prompt()
         end
@@ -928,6 +975,135 @@ function View:_collapsible_at(row0)
   return nil
 end
 
+---@param target "prompt"|"change"|"error"
+---@param blk buffer_chat.Block
+---@return boolean
+local function is_jump_target(target, blk)
+  if target == "prompt" then
+    return blk.kind == "user"
+  elseif target == "change" then
+    return blk.kind == "changes" or blk.changes ~= nil or (blk.kind == "tool_call" and blk.tool_kind == "edit")
+  end
+  return (blk.kind == "tool_call" and blk.status == "failed") or (blk.kind == "notice" and blk.level == "error")
+end
+
+---@param target "prompt"|"change"|"error"
+---@param dir 1|-1
+function View:jump(target, dir)
+  local blocks = {}
+  for _, blk in ipairs(self.session.blocks) do
+    blocks[blk.id] = blk
+  end
+  local rows = {}
+  for _, r in ipairs(self._ranges) do
+    if blocks[r.block_id] and is_jump_target(target, blocks[r.block_id]) then
+      rows[#rows + 1] = r.anchor_row
+    end
+  end
+  if target == "prompt" then
+    rows[#rows + 1] = self:_get_sep_row() + 2
+  end
+  local row = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local left, dest = vim.v.count1, nil
+  for i = dir == 1 and 1 or #rows, dir == 1 and #rows or 1, dir do
+    if (rows[i] - row) * dir > 0 then
+      dest = rows[i]
+      left = left - 1
+      if left == 0 then
+        break
+      end
+    end
+  end
+  if not dest then
+    util.notify(string.format("no %s %s", dir == 1 and "next" or "previous", target), vim.log.levels.INFO)
+    return
+  end
+  vim.cmd("normal! m'")
+  vim.api.nvim_win_set_cursor(0, { math.min(dest + 1, vim.api.nvim_buf_line_count(self.buf)), 0 })
+end
+
+---Put the files of a turn in the quickfix list: the turn at the cursor, or else the last one.
+---@return boolean
+function View:open_changed_files()
+  local row = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local at_cursor = nil
+  for _, r in ipairs(self._ranges) do
+    if row >= r.start_row and row <= r.end_row then
+      at_cursor = r.block_id
+    end
+  end
+  local target = nil
+  for _, blk in ipairs(self.session.blocks) do
+    if blk.kind == "changes" then
+      target = blk
+      if blk.id == at_cursor then
+        break
+      end
+    end
+  end
+  if not target then
+    util.notify("no edited files in this chat yet", vim.log.levels.INFO)
+    return false
+  end
+  vim.fn.setqflist({}, " ", { title = "buffer-chat: edited files", items = changes.quickfix_items(target.files) })
+  vim.cmd("botright copen")
+  return true
+end
+
+---Quote transcript lines in the prompt together with a comment.
+---@param quoted string[]
+---@param row0 integer first quoted row
+function View:quote(quoted, row0)
+  if row0 >= self:_get_sep_row() then
+    util.notify("select text in the transcript to quote it", vim.log.levels.INFO)
+    return
+  end
+  while #quoted > 0 and vim.trim(quoted[#quoted]) == "" do
+    quoted[#quoted] = nil
+  end
+  if #quoted == 0 then
+    util.notify("nothing to quote", vim.log.levels.INFO)
+    return
+  end
+  -- Diff and output lines do not say where they come from.
+  local source = nil
+  for _, r in ipairs(self._ranges) do
+    if row0 >= r.start_row and row0 <= r.end_row then
+      for _, blk in ipairs(self.session.blocks) do
+        if blk.id == r.block_id and row0 > r.anchor_row then
+          if blk.kind == "tool_call" then
+            source = blk.title
+          elseif blk.kind == "permission" and not blk.is_question then
+            source = blk.tool_call.title or blk.tool_call.name
+          end
+        end
+      end
+    end
+  end
+  local out = {}
+  if source then
+    out[1] = "About " .. tostring(source):gsub("%s+", " ") .. ":"
+  end
+  for _, line in ipairs(quoted) do
+    out[#out + 1] = line == "" and ">" or ("> " .. line)
+  end
+  local session = self.session
+  vim.ui.input({ prompt = "Comment (empty: quote only): " }, function(text)
+    if text == nil or self._closed or self.session ~= session then
+      return
+    end
+    local comment = vim.trim(text)
+    if comment ~= "" then
+      vim.list_extend(out, { "", comment })
+    end
+    if vim.trim(self:get_prompt_text()) ~= "" then
+      table.insert(out, 1, "")
+    end
+    self:append_prompt_text(table.concat(out, "\n"))
+    util.notify("added to your prompt", vim.log.levels.INFO)
+  end)
+end
+
 ---@return boolean
 function View:toggle_block_at_cursor()
   local r = self:_collapsible_at()
@@ -1276,6 +1452,10 @@ function View:_setup_keymaps()
     permission.respond(self.session, "reject")
   end, "reject permission")
 
+  map("n", km.reject_reason, function()
+    permission.respond(self.session, "reject_reason")
+  end, "reject permission with a reason")
+
   map("n", km.approve_select, function()
     permission.respond(self.session, "select")
   end, "select permission response")
@@ -1295,9 +1475,35 @@ function View:_setup_keymaps()
   map("n", km.review, function()
     require("buffer-chat.relay").review()
   end, "review last answer with another provider")
+
+  map("x", km.quote, function()
+    local from, to, mode = vim.fn.getpos("v"), vim.fn.getpos("."), vim.api.nvim_get_mode().mode
+    local quoted = vim.fn.getregion(from, to, { type = mode })
+    vim.cmd("normal! \27")
+    self:quote(quoted, math.min(from[2], to[2]) - 1)
+  end, "quote selection with a comment")
+
+  map("n", km.changed_files, function()
+    self:open_changed_files()
+  end, "list files edited in a turn")
+
+  for _, target in ipairs({ "prompt", "change", "error" }) do
+    map("n", km["next_" .. target], function()
+      self:jump(target, 1)
+    end, "next " .. target)
+    map("n", km["prev_" .. target], function()
+      self:jump(target, -1)
+    end, "previous " .. target)
+  end
 end
 
 function View:_setup_commands()
+  vim.api.nvim_buf_create_user_command(self.buf, "BufferChatQuote", function(opts)
+    self:quote(vim.api.nvim_buf_get_lines(self.buf, opts.line1 - 1, opts.line2, false), opts.line1 - 1)
+  end, { range = true, desc = "Quote transcript lines in the prompt with a comment" })
+  vim.api.nvim_buf_create_user_command(self.buf, "BufferChatFiles", function()
+    self:open_changed_files()
+  end, { desc = "List the files edited in a turn in the quickfix window" })
   require("buffer-chat.commands").register_buffer(self.buf)
 end
 
@@ -1309,6 +1515,7 @@ function View:_setup_autocmds()
     callback = function(ev)
       if ev.event == "BufEnter" then
         last_buf = self.buf
+        self._unseen = false
       end
       self:_sync_modifiable()
       if ev.event == "BufEnter" or ev.event == "WinEnter" then

@@ -34,6 +34,7 @@ def run_agy():
     current_effort = "high"
     pending_cancel = {"id": None}
     held = {"id": None}
+    refusals = {"count": 0}
     client_caps = {}
 
     def config_options():
@@ -184,6 +185,18 @@ def run_agy():
             if text == "TRIGGER_HOLD":
                 held["id"] = mid
                 send_update(session_id, {"sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": {"type": "text", "text": "Wor"}})
+                continue
+            if text.startswith("REFUSE_") and (text == "REFUSE_ALWAYS" or refusals["count"] < 2):
+                # Like the real CLI just after a permission answer; the turn may end meanwhile.
+                refusals["count"] += 1
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Can't add this prompt: the running prompt is waiting for a permission or question answer; answer it"}})
+                if held["id"] is not None:
+                    send({"jsonrpc": "2.0", "id": held["id"], "result": {"stopReason": "end_turn"}})
+                    held["id"] = None
+                continue
+            if text == "REFUSE_TWICE":
+                send_update(session_id, {"sessionUpdate": "agent_message_chunk", "messageId": "m2", "content": {"type": "text", "text": "Got " + text}})
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
                 continue
             if held["id"] is not None:
                 # Like the real CLI: the earlier request ends at once, the work goes on.
