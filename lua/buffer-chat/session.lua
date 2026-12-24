@@ -15,6 +15,9 @@ local M = {}
 ---@field title? string
 ---@field tool_kind? string
 ---@field status? string
+---@field exit_code? integer
+---@field started_ns? integer
+---@field ended_ns? integer
 ---@field raw_input? any
 ---@field raw_output? any
 ---@field content? table[]
@@ -26,6 +29,11 @@ local M = {}
 ---@field chosen_label? string
 ---@field respond? fun(option?: table)
 ---@field level? "info"|"warn"|"error"
+---@field tag? string
+---@field parent_id? string
+---@field is_question? boolean
+---@field is_elicitation? boolean
+---@field questions? table[]
 
 ---@class buffer_chat.Session
 ---@field provider_name string
@@ -50,6 +58,7 @@ local M = {}
 ---@field private _tool_blocks table<string, buffer_chat.Block>
 ---@field private _turn_plan_block? buffer_chat.Block
 ---@field private _turn_active boolean
+---@field private _thinking_started_ns? integer
 ---@field private _started boolean
 ---@field private _pre_perm_state? string
 ---@field private _on_change? fun(reason: string)
@@ -58,6 +67,16 @@ local M = {}
 ---@field private _closing_on_error boolean
 local Session = {}
 Session.__index = Session
+
+local function is_running_status(status)
+  return status == "in_progress" or status == "running" or status == "pending"
+end
+
+---@param status? string
+---@return boolean
+local function is_terminal_status(status)
+  return status == "completed" or status == "failed" or status == "cancelled"
+end
 
 ---@param err any
 ---@return string
@@ -74,7 +93,7 @@ end
 
 ---@param provider_name string
 ---@param provider_cfg buffer_chat.ResolvedProvider|table
----@param opts? { cwd?: string, auth_hint?: string, on_change?: fun(reason: string), on_permission?: fun(block: buffer_chat.Block) }
+---@param opts? { cwd?: string, auth_hint?: string, warm_client?: table, on_change?: fun(reason: string), on_permission?: fun(block: buffer_chat.Block) }
 ---@return buffer_chat.Session
 function M.new(provider_name, provider_cfg, opts)
   opts = opts or {}
@@ -103,6 +122,7 @@ function M.new(provider_name, provider_cfg, opts)
     _tool_blocks = {},
     _turn_plan_block = nil,
     _turn_active = false,
+    _thinking_started_ns = nil,
     _started = false,
     _pre_perm_state = nil,
     _on_change = opts.on_change,
@@ -113,9 +133,21 @@ function M.new(provider_name, provider_cfg, opts)
 
   local driver_mod = drivers.get(adapter_name)
   if not driver_mod then
+    if opts.warm_client and type(opts.warm_client.discard) == "function" then
+      opts.warm_client:discard()
+    end
     self.state = "error"
     self:add_notice("error", "Unknown CLI driver adapter: " .. tostring(adapter_name))
     return self
+  end
+
+  local warm_client = nil
+  if opts.warm_client then
+    if opts.warm_client.adapter == adapter_name then
+      warm_client = opts.warm_client
+    elseif type(opts.warm_client.discard) == "function" then
+      opts.warm_client:discard()
+    end
   end
 
   local raw_cfg = provider_cfg.provider_cfg or provider_cfg
@@ -130,6 +162,7 @@ function M.new(provider_name, provider_cfg, opts)
     cwd = cwd,
     env = provider_cfg.env,
     provider_cfg = raw_cfg,
+    warm_client = warm_client,
     request_timeout_ms = config.options.request_timeout_ms,
     on_event = function(event)
       self:_on_event(event)
@@ -140,13 +173,14 @@ function M.new(provider_name, provider_cfg, opts)
     on_exit = function(code, signal, expected_cancel)
       if self.state ~= "stopped" then
         self:_resolve_all_permissions_cancelled()
+        self:_finalize_open_tools("cancelled")
         self._turn_active = false
         self._started = false
         if self._closing_on_error then
           self._closing_on_error = false
           return
         end
-        self.state = "stopped"
+        self:_set_state("stopped")
         if expected_cancel then
           self:add_notice("info", "CLI process stopped after cancel")
         elseif code ~= 0 or signal ~= 0 then
@@ -162,6 +196,32 @@ function M.new(provider_name, provider_cfg, opts)
   })
 
   return self
+end
+
+---@param new_state string
+function Session:_set_state(new_state)
+  if new_state == "thinking" then
+    if self.state ~= "thinking" or not self._thinking_started_ns then
+      self._thinking_started_ns = vim.uv.hrtime()
+    end
+  else
+    self._thinking_started_ns = nil
+  end
+  self.state = new_state
+end
+
+---@return boolean
+function Session:_has_running_tool()
+  for i = #self.blocks, 1, -1 do
+    local blk = self.blocks[i]
+    if blk.kind == "user" then
+      break
+    end
+    if blk.kind == "tool_call" and is_running_status(blk.status) then
+      return true
+    end
+  end
+  return false
 end
 
 ---@param reason string
@@ -187,12 +247,14 @@ end
 
 ---@param level "info"|"warn"|"error"
 ---@param text string
-function Session:add_notice(level, text)
+---@param tag? string
+function Session:add_notice(level, text, tag)
   self.blocks[#self.blocks + 1] = {
     id = self:_next_block_id(),
     kind = "notice",
     level = level,
     text = text,
+    tag = tag,
   }
   self:_emit("notice")
 end
@@ -215,7 +277,7 @@ function Session:_fail_start(msg)
   if self.driver and not self.driver:is_running() and #self.stderr_tail > 0 then
     msg = msg .. "\n" .. table.concat(self.stderr_tail, "\n")
   end
-  self.state = "error"
+  self:_set_state("error")
   self._turn_active = false
   self._started = false
   self._closing_on_error = true
@@ -230,7 +292,7 @@ function Session:start(load_session_id)
   if not self.driver then
     return
   end
-  self.state = "starting"
+  self:_set_state("starting")
   self._closing_on_error = false
   self._started = false
   self:_emit("state")
@@ -273,7 +335,7 @@ function Session:start(load_session_id)
       end
     end
     self._started = true
-    self.state = "idle"
+    self:_set_state("idle")
     self:_emit("ready")
   end)
 end
@@ -304,7 +366,7 @@ function Session:send_prompt(text)
   }
   self._turn_active = true
   self._turn_plan_block = nil
-  self.state = "thinking"
+  self:_set_state("thinking")
   self:_emit("prompt")
 
   local turn_start_idx = #self.blocks
@@ -313,9 +375,10 @@ function Session:send_prompt(text)
     self._turn_plan_block = nil
     self:_resolve_all_permissions_cancelled()
     if self.state ~= "stopped" and self.state ~= "error" then
-      self.state = "idle"
+      self:_set_state("idle")
     end
     if err then
+      self:_finalize_open_tools("failed", turn_start_idx)
       local err_msg = type(err) == "table" and tostring(err.message or err) or tostring(err)
       local last = self.blocks[#self.blocks]
       local dup_streamed = #self.blocks > turn_start_idx
@@ -332,6 +395,9 @@ function Session:send_prompt(text)
         self:add_notice("error", "Prompt failed: " .. format_error(err))
       end
     elseif type(res) == "table" and res.stop_reason and res.stop_reason ~= "end_turn" then
+      if res.stop_reason == "cancelled" or res.stop_reason == "interrupted" then
+        self:_finalize_open_tools("cancelled", turn_start_idx)
+      end
       self:add_notice("info", "Turn stopped: " .. tostring(res.stop_reason))
     end
     self:_emit("turn_end")
@@ -344,7 +410,7 @@ function Session:cancel()
   if not self.driver or not self._turn_active then
     return
   end
-  self.state = "cancelling"
+  self:_set_state("cancelling")
   self.driver:cancel()
   self:_emit("state")
 end
@@ -354,9 +420,10 @@ function Session:stop()
     return
   end
   self:_resolve_all_permissions_cancelled()
+  self:_finalize_open_tools("cancelled")
   self._turn_active = false
   self._started = false
-  self.state = "stopped"
+  self:_set_state("stopped")
   if self.driver then
     self.driver:stop()
   end
@@ -387,17 +454,18 @@ function Session:_on_event(event)
     local text = event.text or ""
     if text ~= "" then
       local last = self.blocks[#self.blocks]
-      if last and last.kind == "assistant" then
+      if last and last.kind == "assistant" and last.parent_id == event.parent_id then
         last.text = (last.text or "") .. text
       else
         self.blocks[#self.blocks + 1] = {
           id = self:_next_block_id(),
           kind = "assistant",
           text = text,
+          parent_id = event.parent_id,
         }
       end
       if #self.pending_permissions == 0 and self._turn_active then
-        self.state = "streaming"
+        self:_set_state("streaming")
       end
       self:_emit("stream")
     end
@@ -405,7 +473,7 @@ function Session:_on_event(event)
     local text = event.text or ""
     if text ~= "" then
       local last = self.blocks[#self.blocks]
-      if last and last.kind == "thought" then
+      if last and last.kind == "thought" and last.parent_id == event.parent_id then
         last.text = (last.text or "") .. text
       else
         self.blocks[#self.blocks + 1] = {
@@ -413,10 +481,11 @@ function Session:_on_event(event)
           kind = "thought",
           text = text,
           expanded = config.options.expand_thoughts,
+          parent_id = event.parent_id,
         }
       end
-      if #self.pending_permissions == 0 and self._turn_active and self.state == "idle" then
-        self.state = "thinking"
+      if #self.pending_permissions == 0 and self._turn_active and (self.state == "idle" or self.state == "streaming") then
+        self:_set_state("thinking")
       end
       self:_emit("stream")
     end
@@ -462,7 +531,35 @@ function Session:_on_event(event)
     end
     self.pending_permissions[#self.pending_permissions + 1] = blk
     self.blocks[#self.blocks + 1] = blk
-    self.state = "permission"
+    self:_set_state("permission")
+    self:_emit("permission")
+    if self._on_permission then
+      self._on_permission(blk)
+    end
+  elseif etype == "question" then
+    local questions = type(event.questions) == "table" and event.questions or {}
+    local title = event.title
+    if (not title or title == "") and questions[1] then
+      title = tostring(questions[1].question or questions[1].header or "User input requested")
+    end
+    local blk = {
+      id = self:_next_block_id(),
+      kind = "permission",
+      is_question = true,
+      is_elicitation = event.is_elicitation == true,
+      questions = questions,
+      tool_call = { title = title or "User input requested" },
+      options = type(event.options) == "table" and event.options or {},
+      perm_state = "pending",
+      chosen_label = nil,
+      respond = event.respond,
+    }
+    if #self.pending_permissions == 0 then
+      self._pre_perm_state = self.state
+    end
+    self.pending_permissions[#self.pending_permissions + 1] = blk
+    self.blocks[#self.blocks + 1] = blk
+    self:_set_state("permission")
     self:_emit("permission")
     if self._on_permission then
       self._on_permission(blk)
@@ -497,10 +594,32 @@ function Session:_on_event(event)
       used = event.used,
       size = event.size,
       cost = event.cost,
+      duration_ms = event.duration_ms,
+      num_turns = event.num_turns,
+      input_tokens = event.input_tokens,
+      output_tokens = event.output_tokens,
+      cache_read_tokens = event.cache_read_tokens,
+      cache_creation_tokens = event.cache_creation_tokens,
     }
     self:_emit("usage")
   elseif etype == "notice" then
-    self:add_notice(event.level or "info", tostring(event.text or ""))
+    self:add_notice(event.level or "info", tostring(event.text or ""), event.tag)
+  end
+end
+
+---@param status "cancelled"|"failed"
+---@param start_idx? integer
+function Session:_finalize_open_tools(status, start_idx)
+  local from = start_idx and math.max(1, start_idx) or 1
+  local now_ns = vim.uv.hrtime()
+  for i = from, #self.blocks do
+    local blk = self.blocks[i]
+    if blk.kind == "tool_call" and is_running_status(blk.status) then
+      blk.status = status
+      if blk.started_ns and not blk.ended_ns then
+        blk.ended_ns = now_ns
+      end
+    end
   end
 end
 
@@ -508,23 +627,31 @@ end
 function Session:_upsert_tool_call(update)
   local tc_id = update.id or ("tool_" .. tostring(self._block_seq + 1))
   local blk = self._tool_blocks[tc_id]
+  local is_stream_only = false
+  local now_ns = vim.uv.hrtime()
   if not blk then
+    local st = update.status or "pending"
     blk = {
       id = self:_next_block_id(),
       kind = "tool_call",
       tool_call_id = tc_id,
       title = update.title or tc_id,
       tool_kind = update.tool_kind,
-      status = update.status or "pending",
+      status = st,
+      exit_code = update.exit_code,
+      started_ns = is_running_status(st) and now_ns or nil,
+      ended_ns = nil,
       raw_input = update.raw_input,
       raw_output = update.raw_output,
       content = update.content,
       locations = update.locations,
+      parent_id = update.parent_id,
       expanded = config.options.expand_tools,
     }
     self._tool_blocks[tc_id] = blk
     self.blocks[#self.blocks + 1] = blk
   else
+    local status_changed = (update.status ~= nil and update.status ~= blk.status)
     if update.title ~= nil then
       blk.title = update.title
     end
@@ -533,6 +660,9 @@ function Session:_upsert_tool_call(update)
     end
     if update.status ~= nil then
       blk.status = update.status
+    end
+    if update.exit_code ~= nil then
+      blk.exit_code = update.exit_code
     end
     if update.raw_input ~= nil then
       blk.raw_input = update.raw_input
@@ -546,12 +676,29 @@ function Session:_upsert_tool_call(update)
     if update.locations ~= nil then
       blk.locations = update.locations
     end
+    if update.parent_id ~= nil then
+      blk.parent_id = update.parent_id
+    end
+    if not blk.started_ns and is_running_status(blk.status) then
+      blk.started_ns = now_ns
+    elseif blk.started_ns and not blk.ended_ns and is_terminal_status(blk.status) then
+      blk.ended_ns = now_ns
+    end
+    is_stream_only = (not status_changed and type(update.append_output) == "string" and update.append_output ~= "")
   end
   if type(update.append_output) == "string" and update.append_output ~= "" then
     local prev = type(blk.raw_output) == "string" and blk.raw_output or ""
     blk.raw_output = prev .. update.append_output
   end
-  self:_emit("tool")
+  if is_terminal_status(blk.status)
+    and self._turn_active
+    and #self.pending_permissions == 0
+    and (self.state == "streaming" or self.state == "idle")
+    and not self:_has_running_tool()
+  then
+    self:_set_state("thinking")
+  end
+  self:_emit(is_stream_only and "tool_stream" or "tool")
 end
 
 ---@param block buffer_chat.Block
@@ -560,6 +707,7 @@ function Session:resolve_permission(block, option)
   if not block or block.perm_state ~= "pending" then
     return
   end
+  block._prompting = false
   for i, p in ipairs(self.pending_permissions) do
     if p == block then
       table.remove(self.pending_permissions, i)
@@ -584,9 +732,9 @@ function Session:resolve_permission(block, option)
 
   if #self.pending_permissions == 0 then
     if self._turn_active then
-      self.state = (self._pre_perm_state == "streaming") and "streaming" or "thinking"
+      self:_set_state((self._pre_perm_state == "streaming") and "streaming" or "thinking")
     elseif self.state == "permission" then
-      self.state = "idle"
+      self:_set_state("idle")
     end
     self._pre_perm_state = nil
   end
@@ -721,6 +869,11 @@ end
 ---@return boolean
 function Session:is_busy()
   return self._turn_active
+end
+
+---@return boolean
+function Session:is_started()
+  return self._started == true
 end
 
 return M

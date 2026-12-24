@@ -8,6 +8,7 @@ local M = {}
 ---@field cwd? string
 ---@field env? table<string, string>
 ---@field request_timeout_ms? integer
+---@field jsonrpc_version? string
 ---@field on_notification? fun(method: string, params: table)
 ---@field on_request? fun(method: string, params: table, respond: fun(result: any, err?: table))
 ---@field on_stderr? fun(line: string)
@@ -39,14 +40,14 @@ function M.new(opts)
     end,
     on_stderr = function(line)
       util.log("stderr", line)
-      if opts.on_stderr then
-        opts.on_stderr(line)
+      if self._opts.on_stderr then
+        self._opts.on_stderr(line)
       end
     end,
     on_exit = function(code, signal)
       self:_fail_all_pending(string.format("CLI process exited (code=%d, signal=%d)", code, signal))
-      if opts.on_exit then
-        opts.on_exit(code, signal)
+      if self._opts.on_exit then
+        self._opts.on_exit(code, signal)
       end
     end,
   })
@@ -69,6 +70,28 @@ function JsonRpcClient:stop()
   self._transport:stop()
 end
 
+---@param handlers { on_notification?: fun(method: string, params: table), on_request?: fun(method: string, params: table, respond: fun(result: any, err?: table)), on_stderr?: fun(line: string), on_exit?: fun(code: integer, signal: integer), request_timeout_ms?: integer }
+function JsonRpcClient:set_handlers(handlers)
+  if type(handlers) ~= "table" then
+    return
+  end
+  if handlers.on_notification ~= nil then
+    self._opts.on_notification = handlers.on_notification or nil
+  end
+  if handlers.on_request ~= nil then
+    self._opts.on_request = handlers.on_request or nil
+  end
+  if handlers.on_stderr ~= nil then
+    self._opts.on_stderr = handlers.on_stderr or nil
+  end
+  if handlers.on_exit ~= nil then
+    self._opts.on_exit = handlers.on_exit or nil
+  end
+  if handlers.request_timeout_ms ~= nil then
+    self._opts.request_timeout_ms = handlers.request_timeout_ms
+  end
+end
+
 ---@param msg string
 function JsonRpcClient:_fail_all_pending(msg)
   local pending = self._pending
@@ -85,6 +108,9 @@ end
 ---@param payload table
 ---@return boolean, string?
 function JsonRpcClient:_send_json(payload)
+  if self._opts.jsonrpc_version and payload.jsonrpc == nil then
+    payload.jsonrpc = self._opts.jsonrpc_version
+  end
   util.log(">>>", payload)
   local ok, encoded = pcall(vim.json.encode, payload)
   if not ok then

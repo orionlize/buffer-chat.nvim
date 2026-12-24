@@ -92,8 +92,9 @@ local function join_text_parts(parts)
 end
 
 ---@param changes? table[]
+---@param cwd? string
 ---@return table[]
-local function file_changes_to_content(changes)
+local function file_changes_to_content(changes, cwd)
   local items = {}
   if type(changes) ~= "table" then
     return items
@@ -102,12 +103,28 @@ local function file_changes_to_content(changes)
     if type(ch) == "table" then
       items[#items + 1] = {
         type = "diff",
-        path = ch.path or "file",
-        newText = ch.diff or "",
+        path = util.shorten_path(ch.path or "file", cwd),
+        diff = ch.diff or "",
       }
     end
   end
   return items
+end
+
+---@param changes? table[]
+---@param cwd? string
+---@return table[]?
+local function file_changes_to_locations(changes, cwd)
+  if type(changes) ~= "table" then
+    return nil
+  end
+  local locs = {}
+  for _, ch in ipairs(changes) do
+    if type(ch) == "table" and type(ch.path) == "string" and ch.path ~= "" then
+      locs[#locs + 1] = { path = util.shorten_path(ch.path, cwd) }
+    end
+  end
+  return #locs > 0 and locs or nil
 end
 
 ---@param models? table[]
@@ -445,9 +462,45 @@ function CodexDriver:supports_resume()
   return true
 end
 
+---@param res any
+---@param cwd string
+---@return table[]
+local function normalize_threads_list(res, cwd)
+  local sessions = {}
+  local data = type(res) == "table" and res.data or {}
+  for _, t in ipairs(data or {}) do
+    if type(t) == "table" and t.id then
+      local ts = t.recencyAt or t.updatedAt or t.createdAt
+      sessions[#sessions + 1] = {
+        session_id = t.id,
+        title = (t.name and t.name ~= "") and t.name or (t.preview and t.preview ~= "" and t.preview:gsub("[\r\n]+", " "):sub(1, 80) or t.id),
+        cwd = t.cwd or cwd,
+        updated_at = type(ts) == "number" and os.date("%Y-%m-%d %H:%M", ts) or nil,
+      }
+    end
+  end
+  return sessions
+end
+
 ---@return boolean
 function CodexDriver:supports_list_sessions()
   return true
+end
+
+---@param cwd string
+---@param cb fun(err?: table, sessions?: table[])
+function CodexDriver:list_sessions(cwd, cb)
+  if not self:is_running() then
+    cb({ message = "codex session is not running" }, nil)
+    return
+  end
+  self._rpc:request("thread/list", { cwd = cwd, limit = 50 }, function(list_err, res)
+    if list_err then
+      cb(list_err, nil)
+      return
+    end
+    cb(nil, normalize_threads_list(res, cwd))
+  end, 15000)
 end
 
 ---@param method string
@@ -480,6 +533,35 @@ function CodexDriver:_on_notification(method, params)
       id = params.itemId,
       append_output = params.delta,
     })
+  elseif method == "item/mcpToolCall/progress" and params.itemId and params.message then
+    self:_emit({
+      type = "tool_call",
+      id = params.itemId,
+      append_output = tostring(params.message) .. "\n",
+    })
+  elseif method == "turn/diff/updated" and type(params.diff) == "string" and params.diff ~= "" then
+    local tid = "turn_diff_" .. tostring(params.turnId or "current")
+    self:_emit({
+      type = "tool_call",
+      id = tid,
+      title = "Turn diff",
+      tool_kind = "edit",
+      status = "completed",
+      content = {
+        {
+          type = "diff",
+          path = "turn diff",
+          diff = params.diff,
+        },
+      },
+    })
+  elseif method == "thread/compacted" then
+    self:_emit({
+      type = "notice",
+      level = "info",
+      tag = "compaction",
+      text = "Context compacted",
+    })
   elseif method == "item/started" and type(params.item) == "table" then
     self:_handle_item(params.item, false, false)
   elseif method == "item/completed" and type(params.item) == "table" then
@@ -506,8 +588,11 @@ function CodexDriver:_on_notification(method, params)
       size = tu.modelContextWindow,
     })
   elseif method == "error" and type(params.error) == "table" then
-    if not params.willRetry then
-      self._last_error_msg = tostring(params.error.message or "codex error")
+    local msg = tostring(params.error.message or "codex error")
+    if params.willRetry then
+      self:_emit({ type = "notice", level = "warn", text = "Retrying: " .. msg })
+    else
+      self._last_error_msg = msg
     end
   elseif method == "turn/completed" and type(params.turn) == "table" then
     local turn = params.turn
@@ -571,8 +656,10 @@ function CodexDriver:_handle_item(item, completed, replayed)
       title = tostring(item.command or "command"),
       tool_kind = "execute",
       status = normalize_status(item.status),
+      exit_code = type(item.exitCode) == "number" and item.exitCode or nil,
       raw_input = { command = item.command, cwd = item.cwd },
       raw_output = item.aggregatedOutput,
+      parent_id = item.parentItemId or item.parent_id,
     })
   elseif itype == "fileChange" then
     self:_emit({
@@ -581,7 +668,9 @@ function CodexDriver:_handle_item(item, completed, replayed)
       title = "File changes",
       tool_kind = "edit",
       status = normalize_status(item.status),
-      content = file_changes_to_content(item.changes),
+      content = file_changes_to_content(item.changes, self._opts.cwd),
+      locations = file_changes_to_locations(item.changes, self._opts.cwd),
+      parent_id = item.parentItemId or item.parent_id,
     })
   elseif itype == "mcpToolCall" then
     local title = tostring(item.server or "mcp") .. "." .. tostring(item.tool or "tool")
@@ -593,6 +682,7 @@ function CodexDriver:_handle_item(item, completed, replayed)
       status = normalize_status(item.status),
       raw_input = item.arguments,
       raw_output = item.result or item.error,
+      parent_id = item.parentItemId or item.parent_id,
     })
   elseif itype == "webSearch" then
     self:_emit({
@@ -603,16 +693,56 @@ function CodexDriver:_handle_item(item, completed, replayed)
       status = completed and "completed" or "in_progress",
       raw_input = item.action,
       raw_output = item.results,
+      parent_id = item.parentItemId or item.parent_id,
     })
-  elseif itype == "plan" and type(item.text) == "string" and item.text ~= "" then
+  elseif itype == "collabAgentToolCall" or itype == "subAgent" then
+    local label = tostring(item.tool or item.name or "collab")
+    if type(item.prompt) == "string" and item.prompt ~= "" then
+      local p = item.prompt:gsub("[\r\n]+", " ")
+      local cut, was_cut = util.truncate_chars(p, 50)
+      label = label .. ": " .. (was_cut and (cut .. "...") or cut)
+    end
     self:_emit({
       type = "tool_call",
       id = item.id,
-      title = "Plan",
+      title = "agent " .. label,
       tool_kind = "other",
-      status = completed and "completed" or "in_progress",
-      raw_output = item.text,
+      status = normalize_status(item.status),
+      raw_input = {
+        tool = item.tool,
+        prompt = item.prompt,
+        senderThreadId = item.senderThreadId,
+        receiverThreadIds = item.receiverThreadIds,
+      },
+      raw_output = item.agentsStates or item.result,
+      parent_id = item.parentItemId or item.parent_id,
     })
+  elseif itype == "contextCompaction" then
+    if completed or replayed then
+      self:_emit({
+        type = "notice",
+        level = "info",
+        tag = "compaction",
+        text = "Context compacted",
+      })
+    end
+  elseif itype == "imageGeneration" or itype == "imageView" then
+    self:_emit({
+      type = "tool_call",
+      id = item.id,
+      title = itype == "imageView"
+        and ("image_view " .. tostring(item.path and util.shorten_path(item.path, self._opts.cwd) or ""))
+        or ("image_generation: " .. tostring(item.prompt or "")),
+      tool_kind = "other",
+      status = normalize_status(item.status),
+      raw_input = item.prompt or item.path,
+      raw_output = item.result,
+      parent_id = item.parentItemId or item.parent_id,
+    })
+  elseif itype == "plan" and type(item.text) == "string" and item.text ~= "" then
+    if completed or replayed then
+      self:_emit({ type = "assistant_delta", text = item.text })
+    end
   end
 end
 
@@ -626,10 +756,42 @@ function CodexDriver:_on_server_request(method, params, respond)
       or ("File change: " .. tostring(params.reason or params.itemId))
     local options = {
       { optionId = "accept", name = "Allow once", kind = "allow_once" },
-      { optionId = "acceptForSession", name = "Allow for session", kind = "allow_always" },
-      { optionId = "decline", name = "Decline", kind = "reject_once" },
-      { optionId = "cancel", name = "Cancel turn", kind = "reject_always" },
     }
+    if is_cmd and type(params.proposedExecpolicyAmendment) == "table" and #params.proposedExecpolicyAmendment > 0 then
+      local parts = {}
+      for _, tok in ipairs(params.proposedExecpolicyAmendment) do
+        parts[#parts + 1] = tostring(tok)
+      end
+      options[#options + 1] = {
+        optionId = "acceptWithExecpolicyAmendment",
+        name = "Always allow: " .. table.concat(parts, " "),
+        kind = "allow_always",
+        _decision = {
+          acceptWithExecpolicyAmendment = {
+            execpolicy_amendment = params.proposedExecpolicyAmendment,
+          },
+        },
+      }
+    end
+    if is_cmd and type(params.proposedNetworkPolicyAmendments) == "table" then
+      for _, amendment in ipairs(params.proposedNetworkPolicyAmendments) do
+        if type(amendment) == "table" and amendment.action == "allow" and type(amendment.host) == "string" and amendment.host ~= "" then
+          options[#options + 1] = {
+            optionId = "applyNetworkPolicyAmendment",
+            name = "Always allow host: " .. amendment.host,
+            kind = "allow_always",
+            _decision = {
+              applyNetworkPolicyAmendment = {
+                network_policy_amendment = amendment,
+              },
+            },
+          }
+        end
+      end
+    end
+    options[#options + 1] = { optionId = "acceptForSession", name = "Allow for session", kind = "allow_always" }
+    options[#options + 1] = { optionId = "decline", name = "Decline", kind = "reject_once" }
+    options[#options + 1] = { optionId = "cancel", name = "Cancel turn", kind = "reject_always" }
     self:_emit({
       type = "permission",
       tool_call = {
@@ -639,7 +801,7 @@ function CodexDriver:_on_server_request(method, params, respond)
       },
       options = options,
       respond = function(option)
-        local decision = (option and option.optionId) or "decline"
+        local decision = (option and (option._decision or option.optionId)) or "decline"
         respond({ decision = decision })
       end,
     })
@@ -669,6 +831,82 @@ function CodexDriver:_on_server_request(method, params, respond)
         else
           respond({ permissions = vim.empty_dict() })
         end
+      end,
+    })
+    return
+  end
+
+  if method == "item/tool/requestUserInput" and type(params.questions) == "table" then
+    local questions = {}
+    for i, q in ipairs(params.questions) do
+      if type(q) == "table" then
+        local opts = {}
+        if type(q.options) == "table" then
+          for _, o in ipairs(q.options) do
+            if type(o) == "table" then
+              opts[#opts + 1] = {
+                label = tostring(o.label or o.value or ""),
+                description = type(o.description) == "string" and o.description or nil,
+                value = tostring(o.label or o.value or ""),
+              }
+            elseif type(o) == "string" then
+              opts[#opts + 1] = { label = o, value = o }
+            end
+          end
+        end
+        questions[#questions + 1] = {
+          id = tostring(q.id or ("q" .. tostring(i))),
+          header = type(q.header) == "string" and q.header or nil,
+          question = tostring(q.question or q.header or "Input requested"),
+          options = opts,
+          is_other = q.isOther == true,
+        }
+      end
+    end
+    self:_emit({
+      type = "question",
+      title = questions[1] and questions[1].question or "User input requested",
+      questions = questions,
+      respond = function(option)
+        if not option or type(option.answers) ~= "table" then
+          respond({ answers = vim.empty_dict() })
+          return
+        end
+        local formatted = {}
+        for qid, val in pairs(option.answers) do
+          if type(val) == "table" then
+            local list = {}
+            for _, item in ipairs(val) do
+              list[#list + 1] = tostring(item)
+            end
+            formatted[tostring(qid)] = { answers = list }
+          else
+            formatted[tostring(qid)] = { answers = { tostring(val) } }
+          end
+        end
+        respond({ answers = formatted })
+      end,
+    })
+    return
+  end
+
+  if method == "mcpServer/elicitation/request" then
+    local options = {
+      { optionId = "accept", name = "Accept", kind = "allow_once" },
+      { optionId = "decline", name = "Decline", kind = "reject_once" },
+      { optionId = "cancel", name = "Cancel", kind = "reject_always" },
+    }
+    self:_emit({
+      type = "permission",
+      tool_call = {
+        toolCallId = params.requestId or params.serverName,
+        title = "MCP elicitation (" .. tostring(params.serverName or "mcp") .. "): " .. tostring(params.message or ""),
+        rawInput = params.requestedSchema,
+      },
+      options = options,
+      respond = function(option)
+        local action = (option and option.optionId) or "decline"
+        respond({ action = action })
       end,
     })
     return
@@ -832,20 +1070,7 @@ function M.list_sessions(resolved, cwd, cb)
         cb(list_err, nil)
         return
       end
-      local sessions = {}
-      local data = type(res) == "table" and res.data or {}
-      for _, t in ipairs(data or {}) do
-        if type(t) == "table" and t.id then
-          local ts = t.recencyAt or t.updatedAt or t.createdAt
-          sessions[#sessions + 1] = {
-            session_id = t.id,
-            title = (t.name and t.name ~= "") and t.name or (t.preview and t.preview ~= "" and t.preview:gsub("[\r\n]+", " "):sub(1, 80) or t.id),
-            cwd = t.cwd or cwd,
-            updated_at = type(ts) == "number" and os.date("%Y-%m-%d %H:%M", ts) or nil,
-          }
-        end
-      end
-      cb(nil, sessions)
+      cb(nil, normalize_threads_list(res, cwd))
     end)
   end)
 end

@@ -5,18 +5,45 @@ local M = {}
 
 M.SEPARATOR = string.rep("─", 48)
 M.PROMPT_HEADER = "› You"
+M.SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+M.TOOL_BAR_FRAMES = { "▪▫▫", "▫▪▫", "▫▫▪", "▫▪▫" }
+M.ANIM_INTERVAL_MS = 90
+local SHIMMER_STOPS = 5
+local hl_autocmd_registered = false
 
 ---@class buffer_chat.Highlight
 ---@field row integer
 ---@field col_start integer
 ---@field col_end integer
 ---@field hl_group string
+---@field priority? integer
 
 ---@class buffer_chat.BlockRange
 ---@field start_row integer
 ---@field end_row integer
 ---@field block_id string
 ---@field collapsible boolean
+
+---@class buffer_chat.AnimTarget
+---@field row integer
+---@field kind "thinking"|"thought"|"tool"
+---@field col_start integer
+---@field col_end integer
+---@field spinner_col? integer
+---@field started_ns? integer
+
+---@class buffer_chat.Decoration
+---@field row integer
+---@field col integer
+---@field virt_text table[]
+---@field virt_text_pos string
+---@field priority? integer
+
+---@param status? string
+---@return boolean
+local function is_running_status(status)
+  return status == "in_progress" or status == "running" or status == "pending"
+end
 
 ---@param lines string[]
 ---@return string[]
@@ -73,6 +100,52 @@ local function push_text(out, text, guard_fence)
   end
 end
 
+---@param lines string[]
+---@return string
+local function fence_for(lines)
+  local max_run = 2
+  for _, line in ipairs(lines or {}) do
+    local pos = 1
+    while true do
+      local s, e = line:find("`+", pos)
+      if not s then
+        break
+      end
+      local run = e - s + 1
+      if run > max_run then
+        max_run = run
+      end
+      pos = e + 1
+    end
+  end
+  return string.rep("`", max_run + 1)
+end
+
+---@param out string[]
+---@param lang string
+---@param body_lines string[]
+---@param trunc? boolean
+---@param omitted? integer
+local function push_fenced(out, lang, body_lines, trunc, omitted)
+  local all = {}
+  for _, l in ipairs(body_lines) do
+    all[#all + 1] = l
+  end
+  if trunc then
+    if omitted and omitted > 0 then
+      all[#all + 1] = string.format("... (%d more lines truncated)", omitted)
+    else
+      all[#all + 1] = "... (truncated)"
+    end
+  end
+  local fence = fence_for(all)
+  out[#out + 1] = fence .. lang
+  for _, l in ipairs(all) do
+    push_line(out, l)
+  end
+  out[#out + 1] = fence
+end
+
 ---@param items table[]?
 ---@param max_lines integer
 ---@param max_chars integer
@@ -86,43 +159,136 @@ local function format_tool_content(items, max_lines, max_chars)
     if type(item) == "table" then
       if item.type == "diff" then
         local path = item.path or "file"
-        out[#out + 1] = "```diff"
-        push_line(out, "--- " .. tostring(path))
-        push_line(out, "+++ " .. tostring(path))
-        if item.oldText and item.oldText ~= "" then
-          local old_lines, trunc = util.truncate_text(tostring(item.oldText), max_lines, max_chars)
-          for _, l in ipairs(old_lines) do
-            push_line(out, "- " .. l)
+        local body = {}
+        local trunc_any = false
+        local omitted_total = 0
+        if type(item.diff) == "string" and item.diff ~= "" then
+          local diff_lines, trunc, omitted = util.truncate_text(item.diff, max_lines, max_chars)
+          if not (diff_lines[1] and (diff_lines[1]:match("^%-%-%- ") or diff_lines[1]:match("^diff %-%-git"))) then
+            body[#body + 1] = "--- " .. tostring(path)
+            body[#body + 1] = "+++ " .. tostring(path)
           end
-          if trunc then
-            out[#out + 1] = "... (old text truncated)"
+          for _, l in ipairs(diff_lines) do
+            body[#body + 1] = l
+          end
+          trunc_any = trunc
+          omitted_total = omitted or 0
+        else
+          body[#body + 1] = "--- " .. tostring(path)
+          body[#body + 1] = "+++ " .. tostring(path)
+          if item.oldText and item.oldText ~= "" then
+            local old_lines, trunc, omitted = util.truncate_text(tostring(item.oldText), max_lines, max_chars)
+            for _, l in ipairs(old_lines) do
+              body[#body + 1] = "-" .. l
+            end
+            if trunc then
+              trunc_any = true
+              omitted_total = omitted_total + (omitted or 0)
+            end
+          end
+          if item.newText and item.newText ~= "" then
+            local new_lines, trunc, omitted = util.truncate_text(tostring(item.newText), max_lines, max_chars)
+            for _, l in ipairs(new_lines) do
+              body[#body + 1] = "+" .. l
+            end
+            if trunc then
+              trunc_any = true
+              omitted_total = omitted_total + (omitted or 0)
+            end
           end
         end
-        if item.newText and item.newText ~= "" then
-          local new_lines, trunc = util.truncate_text(tostring(item.newText), max_lines, max_chars)
-          for _, l in ipairs(new_lines) do
-            push_line(out, "+ " .. l)
+        push_fenced(out, "diff", body, trunc_any, omitted_total)
+      elseif item.type == "content" and type(item.content) == "table" then
+        local ctype = item.content.type
+        if ctype == "text" then
+          local body_lines, trunc, omitted = util.truncate_text(tostring(item.content.text or ""), max_lines, max_chars)
+          if #body_lines > 0 then
+            push_fenced(out, "text", body_lines, trunc, omitted)
           end
-          if trunc then
-            out[#out + 1] = "... (new text truncated)"
-          end
-        end
-        out[#out + 1] = "```"
-      elseif item.type == "content" and type(item.content) == "table" and item.content.type == "text" then
-        local body_lines, trunc = util.truncate_text(tostring(item.content.text or ""), max_lines, max_chars)
-        if #body_lines > 0 then
-          out[#out + 1] = "```text"
-          for _, l in ipairs(body_lines) do
-            out[#out + 1] = l
-          end
-          if trunc then
-            out[#out + 1] = "... (truncated)"
-          end
-          out[#out + 1] = "```"
+        elseif ctype == "image" or ctype == "audio" then
+          local mime = item.content.mimeType or item.content.mime_type or item.content.media_type or ctype
+          push_line(out, string.format("[%s: %s]", ctype, tostring(mime)))
+        elseif ctype == "resource" or ctype == "resource_link" then
+          local uri = (type(item.content.resource) == "table" and item.content.resource.uri)
+            or item.content.uri
+            or item.content.name
+            or "resource"
+          push_line(out, string.format("[resource: %s]", tostring(uri)))
         end
       elseif item.type == "terminal" then
         push_line(out, "terminal: " .. tostring(item.terminalId or ""))
       end
+    end
+  end
+  return out
+end
+
+---@param blk buffer_chat.Block
+---@return integer
+local function tool_output_line_count(blk)
+  local count = 0
+  if type(blk.content) == "table" then
+    for _, item in ipairs(blk.content) do
+      if type(item) == "table" then
+        if item.type == "diff" then
+          if type(item.diff) == "string" and item.diff ~= "" then
+            count = count + #util.split_lines(item.diff)
+          else
+            if item.oldText and item.oldText ~= "" then
+              count = count + #util.split_lines(tostring(item.oldText))
+            end
+            if item.newText and item.newText ~= "" then
+              count = count + #util.split_lines(tostring(item.newText))
+            end
+          end
+        elseif item.type == "content" and type(item.content) == "table" and item.content.type == "text" then
+          count = count + #util.split_lines(tostring(item.content.text or ""))
+        end
+      end
+    end
+  end
+  if blk.raw_output ~= nil and blk.raw_output ~= "" then
+    local out_str = type(blk.raw_output) == "string" and blk.raw_output or util.pretty_json(blk.raw_output)
+    count = count + #util.split_lines(out_str)
+  end
+  return count
+end
+
+---@param blk buffer_chat.Block
+---@return string[]
+function M.build_tool_full_output(blk)
+  local out = {}
+  local title = blk.title or blk.tool_call_id or "tool"
+  local status = blk.status or "pending"
+  local hdr = string.format("# [%s] %s", status, title)
+  if type(blk.exit_code) == "number" and blk.exit_code ~= 0 then
+    hdr = hdr .. string.format(" (exit %d)", blk.exit_code)
+  end
+  push_line(out, hdr)
+  out[#out + 1] = ""
+  if blk.raw_input ~= nil then
+    local in_str = type(blk.raw_input) == "string" and util.strip_ansi(blk.raw_input) or util.pretty_json(blk.raw_input)
+    local in_lines = util.split_lines(in_str)
+    if #in_lines > 0 then
+      out[#out + 1] = "## Input"
+      push_fenced(out, type(blk.raw_input) == "string" and "text" or "json", in_lines)
+      out[#out + 1] = ""
+    end
+  end
+  local content_lines = format_tool_content(blk.content, 0, 0)
+  if #content_lines > 0 then
+    out[#out + 1] = "## Content"
+    for _, l in ipairs(content_lines) do
+      out[#out + 1] = l
+    end
+    out[#out + 1] = ""
+  end
+  if blk.raw_output ~= nil and blk.raw_output ~= "" then
+    local out_str = type(blk.raw_output) == "string" and util.strip_ansi(blk.raw_output) or util.pretty_json(blk.raw_output)
+    local out_lines = util.split_lines(out_str)
+    if #out_lines > 0 then
+      out[#out + 1] = "## Output"
+      push_fenced(out, type(blk.raw_output) == "string" and "text" or "json", out_lines)
     end
   end
   return out
@@ -179,6 +345,7 @@ local function add_tool_title_hl(hls, row, line, prefix_len, title, tool_kind, l
         col_start = col_start,
         col_end = col_start + #cmd,
         hl_group = "BufferChatShell",
+        priority = 210,
       }
     else
       hls[#hls + 1] = {
@@ -186,6 +353,7 @@ local function add_tool_title_hl(hls, row, line, prefix_len, title, tool_kind, l
         col_start = prefix_len,
         col_end = prefix_len + #shown,
         hl_group = "BufferChatShell",
+        priority = 210,
       }
     end
     return
@@ -202,6 +370,7 @@ local function add_tool_title_hl(hls, row, line, prefix_len, title, tool_kind, l
         col_start = col_start,
         col_end = col_start + #arg,
         hl_group = "BufferChatPath",
+        priority = 210,
       }
     end
   end
@@ -281,14 +450,35 @@ local function status_hl(status)
 end
 
 ---@param session buffer_chat.Session
----@return string[], buffer_chat.Highlight[], buffer_chat.BlockRange[]
+---@return string[], buffer_chat.Highlight[], buffer_chat.BlockRange[], buffer_chat.AnimTarget[], buffer_chat.Decoration[]
 function M.build_transcript(session)
   local lines = {}
   local hls = {}
   local ranges = {}
+  local anim_targets = {}
+  local decor = {}
 
   local max_lines = config.options.max_tool_output_lines
   local max_chars = config.options.max_tool_output_chars
+  local session_active = (session.state == "thinking" or session.state == "streaming")
+
+  local last_user_idx = 0
+  for i = #session.blocks, 1, -1 do
+    if session.blocks[i].kind == "user" then
+      last_user_idx = i
+      break
+    end
+  end
+  local has_running_tool = false
+  if session_active then
+    for i = last_user_idx + 1, #session.blocks do
+      local blk = session.blocks[i]
+      if blk.kind == "tool_call" and is_running_status(blk.status) then
+        has_running_tool = true
+        break
+      end
+    end
+  end
 
   local header = "# Buffer Chat · " .. session.provider_name
   if session.title and session.title ~= "" then
@@ -332,7 +522,7 @@ function M.build_transcript(session)
 
   local prev_kind = nil
   local assistant_header_shown = false
-  for _, blk in ipairs(session.blocks) do
+  for blk_idx, blk in ipairs(session.blocks) do
     local start_row = #lines
 
     if blk.kind == "user" then
@@ -355,7 +545,7 @@ function M.build_transcript(session)
         local hdr_row = #lines
         lines[#lines + 1] = "## Assistant"
         hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "BufferChatRoleAssistant" }
-      elseif prev_kind ~= blk.kind and blk.kind == "assistant" then
+      elseif prev_kind ~= blk.kind and prev_kind ~= "user" then
         lines[#lines + 1] = ""
         start_row = #lines
       end
@@ -364,43 +554,131 @@ function M.build_transcript(session)
       elseif blk.kind == "thought" then
         local tlines = util.split_lines(blk.text or "")
         local hdr_row = #lines
+        local is_active_thought = (blk_idx == #session.blocks) and (session.state == "thinking")
+        local arrow = blk.expanded and "▾" or "▸"
+        local prefix = arrow .. " "
+        local label = string.format("Thought (%d lines)", #tlines)
+        local label_hl = is_active_thought and "BufferChatThinking" or "BufferChatThoughtHeader"
         if blk.expanded then
-          lines[#lines + 1] = string.format("▾ Thought (%d lines)", #tlines)
-          hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "BufferChatThought" }
+          lines[#lines + 1] = prefix .. label
+          local shown = lines[hdr_row + 1] or ""
+          hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = math.min(#shown, #arrow), hl_group = "BufferChatMuted", priority = 200 }
+          hls[#hls + 1] = { row = hdr_row, col_start = math.min(#shown, #prefix), col_end = math.min(#shown, #prefix + #label), hl_group = label_hl, priority = 200 }
+          if is_active_thought then
+            anim_targets[#anim_targets + 1] = {
+              row = hdr_row,
+              kind = "thought",
+              col_start = #prefix,
+              col_end = #prefix + #label,
+              started_ns = session._thinking_started_ns,
+            }
+          end
           for _, l in ipairs(tlines) do
             local r = #lines
             lines[#lines + 1] = "  " .. l
             hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatThought" }
+            if not blk.parent_id then
+              decor[#decor + 1] = {
+                row = r,
+                col = 0,
+                virt_text = { { "│", "BufferChatThoughtBorder" } },
+                virt_text_pos = "overlay",
+                priority = 200,
+              }
+            end
           end
         else
           local preview = ""
           for _, l in ipairs(tlines) do
             local trimmed = vim.trim(l)
             if trimmed ~= "" then
-              preview = trimmed:sub(1, 60)
-              if #trimmed > 60 then
-                preview = preview .. "..."
-              end
+              local cut, was_cut = util.truncate_chars(trimmed, 60)
+              preview = was_cut and (cut .. "...") or cut
               break
             end
           end
-          local summary = string.format("▸ Thought (%d lines)", #tlines)
+          local summary = prefix .. label
           if preview ~= "" then
             summary = summary .. "  " .. preview
           end
           push_line(lines, summary)
-          hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "BufferChatThought" }
+          local shown = lines[hdr_row + 1] or ""
+          hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = math.min(#shown, #arrow), hl_group = "BufferChatMuted", priority = 200 }
+          hls[#hls + 1] = { row = hdr_row, col_start = math.min(#shown, #prefix), col_end = math.min(#shown, #prefix + #label), hl_group = label_hl, priority = 200 }
+          if preview ~= "" and #shown > #prefix + #label then
+            hls[#hls + 1] = { row = hdr_row, col_start = #prefix + #label, col_end = #shown, hl_group = "BufferChatThought", priority = 200 }
+          end
+          if is_active_thought then
+            anim_targets[#anim_targets + 1] = {
+              row = hdr_row,
+              kind = "thought",
+              col_start = #prefix,
+              col_end = #prefix + #label,
+              started_ns = session._thinking_started_ns,
+            }
+          end
         end
       elseif blk.kind == "tool_call" then
         local hdr_row = #lines
         local arrow = blk.expanded and "▾" or "▸"
         local st = blk.status or "pending"
+        local is_active_tool = session_active and (blk_idx > last_user_idx) and is_running_status(st)
         local title = blk.title or blk.tool_call_id or "tool"
-        local prefix = string.format("%s [%s] ", arrow, st)
-        local line = prefix .. title
+        local suffix_parts = {}
+        local exit_part = nil
+        if type(blk.exit_code) == "number" and blk.exit_code ~= 0 then
+          exit_part = string.format("exit %d", blk.exit_code)
+          suffix_parts[#suffix_parts + 1] = exit_part
+        end
+        if not blk.expanded then
+          local lc = tool_output_line_count(blk)
+          if lc > 0 then
+            suffix_parts[#suffix_parts + 1] = string.format("%d lines", lc)
+          end
+        end
+        local suffix = #suffix_parts > 0 and (" (" .. table.concat(suffix_parts, ", ") .. ")") or ""
+        local badge = "[" .. st .. "]"
+        local badge_start = #arrow + 1
+        local badge_end = badge_start + #badge
+        local prefix = arrow .. " " .. badge .. " "
+        local line = prefix .. title .. suffix
         push_line(lines, line)
-        hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = status_hl(st) }
-        add_tool_title_hl(hls, hdr_row, lines[hdr_row + 1] or "", #prefix, title, blk.tool_kind, blk.locations)
+        local shown_hdr = lines[hdr_row + 1] or ""
+        hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = math.min(#shown_hdr, #arrow), hl_group = "BufferChatMuted", priority = 200 }
+        hls[#hls + 1] = { row = hdr_row, col_start = math.min(#shown_hdr, badge_start), col_end = math.min(#shown_hdr, badge_end), hl_group = status_hl(st), priority = 200 }
+        add_tool_title_hl(hls, hdr_row, shown_hdr, #prefix, title, blk.tool_kind, blk.locations)
+        local suffix_start = #prefix + #title
+        if #suffix > 0 and #shown_hdr > suffix_start then
+          local suffix_end = math.min(#shown_hdr, suffix_start + #suffix)
+          hls[#hls + 1] = { row = hdr_row, col_start = suffix_start, col_end = suffix_end, hl_group = "BufferChatMuted", priority = 200 }
+          if exit_part then
+            local s_pos, e_pos = shown_hdr:find(exit_part, suffix_start + 1, true)
+            if s_pos and e_pos and e_pos <= suffix_end then
+              hls[#hls + 1] = { row = hdr_row, col_start = s_pos - 1, col_end = e_pos, hl_group = "BufferChatError", priority = 210 }
+            end
+          end
+        end
+        if is_active_tool then
+          anim_targets[#anim_targets + 1] = {
+            row = hdr_row,
+            kind = "tool",
+            spinner_col = badge_start,
+            col_start = badge_start,
+            col_end = badge_end,
+            started_ns = blk.started_ns,
+          }
+        elseif type(blk.started_ns) == "number" and type(blk.ended_ns) == "number" and blk.ended_ns > blk.started_ns then
+          local dur = (blk.ended_ns - blk.started_ns) / 1e9
+          if dur >= 0.1 then
+            decor[#decor + 1] = {
+              row = hdr_row,
+              col = 0,
+              virt_text = { { string.format("  %.1fs", dur), "BufferChatMuted" } },
+              virt_text_pos = "eol",
+              priority = 200,
+            }
+          end
+        end
         if blk.expanded then
           if type(blk.locations) == "table" and #blk.locations > 0 then
             local locs = {}
@@ -423,40 +701,28 @@ function M.build_transcript(session)
           local content_lines = format_tool_content(blk.content, max_lines, max_chars)
           if #content_lines == 0 and blk.raw_input ~= nil then
             local in_str = type(blk.raw_input) == "string" and blk.raw_input or util.pretty_json(blk.raw_input)
-            local in_lines, trunc = util.truncate_text(in_str, max_lines, max_chars)
+            local in_lines, trunc, omitted = util.truncate_text(in_str, max_lines, max_chars)
             if #in_lines > 0 then
               local r = #lines
               lines[#lines + 1] = "  input:"
               hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
-              lines[#lines + 1] = "```json"
-              for _, l in ipairs(in_lines) do
-                lines[#lines + 1] = l
-              end
-              if trunc then
-                lines[#lines + 1] = "... (truncated)"
-              end
-              lines[#lines + 1] = "```"
+              push_fenced(lines, "json", in_lines, trunc, omitted)
             end
           end
           if #content_lines > 0 then
             for _, l in ipairs(content_lines) do
               lines[#lines + 1] = l
             end
-          elseif blk.raw_output ~= nil then
+          end
+          if blk.raw_output ~= nil and blk.raw_output ~= "" then
             local out_str = type(blk.raw_output) == "string" and blk.raw_output or util.pretty_json(blk.raw_output)
-            local out_lines, trunc = util.truncate_text(out_str, max_lines, max_chars)
+            local out_lines, trunc, omitted = util.truncate_text(out_str, max_lines, max_chars)
             if #out_lines > 0 then
               local r = #lines
               lines[#lines + 1] = "  output:"
               hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
-              lines[#lines + 1] = "```text"
-              for _, l in ipairs(out_lines) do
-                lines[#lines + 1] = l
-              end
-              if trunc then
-                lines[#lines + 1] = "... (truncated)"
-              end
-              lines[#lines + 1] = "```"
+              local lang = type(blk.raw_output) == "string" and "text" or "json"
+              push_fenced(lines, lang, out_lines, trunc, omitted)
             end
           end
         end
@@ -488,7 +754,40 @@ function M.build_transcript(session)
       local hdr_row = #lines
       local tc = blk.tool_call or {}
       local title = tc.title or tc.name or tc.toolCallId or "Tool action"
-      if blk.perm_state == "pending" then
+      if blk.is_question then
+        if blk.perm_state == "pending" then
+          lines[#lines + 1] = "### Question"
+          hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "BufferChatPermission" }
+          for qi, q in ipairs(blk.questions or {}) do
+            local qr = #lines
+            local qprefix = #blk.questions > 1 and (tostring(qi) .. ". ") or ""
+            local msuffix = q.is_multi_select and " (multi-select)" or ""
+            push_line(lines, qprefix .. tostring(q.question or q.header or "Question") .. msuffix)
+            hls[#hls + 1] = { row = qr, col_start = 0, col_end = -1, hl_group = "BufferChatTitle" }
+            for oi, opt in ipairs(q.options or {}) do
+              local r = #lines
+              local desc = (type(opt.description) == "string" and opt.description ~= "") and (" — " .. opt.description) or ""
+              push_line(lines, string.format("  [%d] %s%s", oi, tostring(opt.label or opt.name or (opt.value ~= nil and opt.value or "")), desc))
+              hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatPermission" }
+            end
+          end
+          local r = #lines
+          local act_hints = {}
+          if km.approve_select then
+            act_hints[#act_hints + 1] = km.approve_select .. " answer"
+          end
+          if km.reject then
+            act_hints[#act_hints + 1] = km.reject .. " cancel"
+          end
+          push_line(lines, "Action: " .. table.concat(act_hints, " · "))
+          hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+        else
+          local marker = blk.perm_state == "resolved" and "✓" or "✗"
+          push_line(lines, string.format("%s Question: %s — %s", marker, tostring(title), tostring(blk.chosen_label or blk.perm_state)))
+          local group = blk.perm_state == "resolved" and "BufferChatToolOk" or "BufferChatMuted"
+          hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = group }
+        end
+      elseif blk.perm_state == "pending" then
         lines[#lines + 1] = "### Permission Required"
         hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "BufferChatPermission" }
         local title_row = #lines
@@ -496,27 +795,28 @@ function M.build_transcript(session)
         add_permission_title_hl(hls, title_row, lines[title_row + 1] or "")
         if tc.rawInput ~= nil then
           local in_str = type(tc.rawInput) == "string" and tc.rawInput or util.pretty_json(tc.rawInput)
-          local in_lines, trunc = util.truncate_text(in_str, 10, 800)
-          lines[#lines + 1] = "```json"
-          for _, l in ipairs(in_lines) do
-            lines[#lines + 1] = l
-          end
-          if trunc then
-            lines[#lines + 1] = "... (truncated)"
-          end
-          lines[#lines + 1] = "```"
+          local in_lines, trunc, omitted = util.truncate_text(in_str, 10, 800)
+          push_fenced(lines, type(tc.rawInput) == "string" and "text" or "json", in_lines, trunc, omitted)
         end
-        for idx, opt in ipairs(blk.options or {}) do
+        local opts_list = blk.options or {}
+        local has_allow_once = false
+        local has_allow_always = false
+        for idx, opt in ipairs(opts_list) do
+          if opt.kind == "allow_once" then
+            has_allow_once = true
+          elseif opt.kind == "allow_always" then
+            has_allow_always = true
+          end
           local r = #lines
           push_line(lines, string.format("  [%d] %s (%s)", idx, tostring(opt.name or opt.optionId), tostring(opt.kind or "")))
           hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatPermission" }
         end
         local r = #lines
         local act_hints = {}
-        if km.allow_once then
+        if km.allow_once and (has_allow_once or #opts_list == 0) then
           act_hints[#act_hints + 1] = km.allow_once .. " allow"
         end
-        if km.allow_always then
+        if km.allow_always and (has_allow_always or #opts_list == 0) then
           act_hints[#act_hints + 1] = km.allow_always .. " always"
         end
         if km.reject then
@@ -535,12 +835,51 @@ function M.build_transcript(session)
       end
     elseif blk.kind == "notice" then
       local r = #lines
-      local prefix = blk.level == "error" and "Error: " or (blk.level == "warn" and "Warning: " or "Note: ")
-      local hl = blk.level == "error" and "BufferChatError" or (blk.level == "warn" and "BufferChatPermission" or "BufferChatMuted")
-      local nlines = util.split_lines(prefix .. (blk.text or ""))
-      for i, l in ipairs(nlines) do
-        lines[#lines + 1] = l
-        hls[#hls + 1] = { row = r + i - 1, col_start = 0, col_end = -1, hl_group = hl }
+      if blk.tag == "compaction" then
+        local text = tostring(blk.text or "Context compacted")
+        lines[#lines + 1] = "─── " .. text .. " ───"
+        hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+      else
+        local prefix = blk.level == "error" and "Error: " or (blk.level == "warn" and "Warning: " or "Note: ")
+        local hl = blk.level == "error" and "BufferChatError" or (blk.level == "warn" and "BufferChatPermission" or "BufferChatMuted")
+        local nlines = util.split_lines(prefix .. util.strip_ansi(blk.text or ""))
+        for i, l in ipairs(nlines) do
+          lines[#lines + 1] = l
+          hls[#hls + 1] = { row = r + i - 1, col_start = 0, col_end = -1, hl_group = hl }
+        end
+      end
+    end
+
+    if blk.parent_id and (blk.kind == "assistant" or blk.kind == "thought" or blk.kind == "tool_call") then
+      local sub_prefix = "  │ "
+      for row_idx = start_row + 1, #lines do
+        local line = lines[row_idx]
+        if line ~= "## Assistant" and line ~= "" then
+          lines[row_idx] = sub_prefix .. line
+          for hi = #hls, 1, -1 do
+            local h = hls[hi]
+            if h.row == row_idx - 1 then
+              if h.col_end and h.col_end >= 0 then
+                h.col_start = h.col_start + #sub_prefix
+                h.col_end = h.col_end + #sub_prefix
+              end
+            elseif h.row < row_idx - 1 then
+              break
+            end
+          end
+          for ai = #anim_targets, 1, -1 do
+            local t = anim_targets[ai]
+            if t.row == row_idx - 1 then
+              t.col_start = t.col_start + #sub_prefix
+              t.col_end = t.col_end + #sub_prefix
+              if t.spinner_col then
+                t.spinner_col = t.spinner_col + #sub_prefix
+              end
+            elseif t.row < row_idx - 1 then
+              break
+            end
+          end
+        end
       end
     end
 
@@ -554,11 +893,27 @@ function M.build_transcript(session)
     prev_kind = blk.kind
   end
 
+  local show_thinking = (session.state == "thinking") and (not has_running_tool or prev_kind == "thought")
+  if show_thinking then
+    lines[#lines + 1] = ""
+    local r = #lines
+    lines[#lines + 1] = "Thinking..."
+    hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatThinking" }
+    anim_targets[#anim_targets + 1] = {
+      row = r,
+      kind = "thinking",
+      col_start = 0,
+      col_end = #"Thinking...",
+      spinner_col = 0,
+      started_ns = session._thinking_started_ns,
+    }
+  end
+
   if #session.blocks > 0 then
     lines[#lines + 1] = ""
   end
 
-  return lines, hls, ranges
+  return lines, hls, ranges, anim_targets, decor
 end
 
 ---@param session buffer_chat.Session
@@ -583,7 +938,176 @@ function M.build_winbar(session)
       parts[#parts + 1] = used
     end
   end
+  if session.usage and type(session.usage.cost) == "number" and session.usage.cost > 0 then
+    if session.usage.cost >= 0.01 then
+      parts[#parts + 1] = string.format("$%.2f", session.usage.cost)
+    else
+      parts[#parts + 1] = string.format("$%.4f", session.usage.cost)
+    end
+  end
   return " " .. util.escape_statusline(table.concat(parts, " │ ")) .. " "
+end
+
+---@param c1 integer
+---@param c2 integer
+---@param t number
+---@return integer
+local function blend_rgb(c1, c2, t)
+  local r1, g1, b1 = math.floor(c1 / 0x10000) % 256, math.floor(c1 / 0x100) % 256, c1 % 256
+  local r2, g2, b2 = math.floor(c2 / 0x10000) % 256, math.floor(c2 / 0x100) % 256, c2 % 256
+  local r = math.floor(r1 + (r2 - r1) * t + 0.5)
+  local g = math.floor(g1 + (g2 - g1) * t + 0.5)
+  local b = math.floor(b1 + (b2 - b1) * t + 0.5)
+  return r * 0x10000 + g * 0x100 + b
+end
+
+---@param name string
+---@return integer?
+local function resolve_hl_fg(name)
+  local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = name, link = false })
+  if ok and type(hl) == "table" and type(hl.fg) == "number" then
+    return hl.fg
+  end
+  return nil
+end
+
+---@param prefix string
+---@param dim_fg? integer
+---@param mid_fg? integer
+---@param peak_fg? integer
+---@param fallback_links string[]
+local function set_shimmer_ramp(prefix, dim_fg, mid_fg, peak_fg, fallback_links)
+  if vim.o.termguicolors and dim_fg and mid_fg and peak_fg then
+    local stops = {
+      dim_fg,
+      blend_rgb(dim_fg, mid_fg, 0.5),
+      mid_fg,
+      blend_rgb(mid_fg, peak_fg, 0.55),
+      peak_fg,
+    }
+    for i = 1, SHIMMER_STOPS do
+      vim.api.nvim_set_hl(0, prefix .. tostring(i), { fg = stops[i] })
+    end
+  else
+    for i = 1, SHIMMER_STOPS do
+      vim.api.nvim_set_hl(0, prefix .. tostring(i), { link = fallback_links[i] or fallback_links[#fallback_links] })
+    end
+  end
+end
+
+---@param prefix string
+---@param char_idx integer
+---@param char_count integer
+---@param frame integer
+---@return string
+local function shimmer_group(prefix, char_idx, char_count, frame)
+  local period = char_count + 6
+  local center = (frame % period) - 2
+  local dist = math.abs(char_idx - center)
+  local idx
+  if dist < 0.9 then
+    idx = SHIMMER_STOPS
+  elseif dist < 1.9 then
+    idx = SHIMMER_STOPS - 1
+  elseif dist < 2.9 then
+    idx = SHIMMER_STOPS - 2
+  elseif dist < 3.9 then
+    idx = SHIMMER_STOPS - 3
+  else
+    idx = 1
+  end
+  return prefix .. tostring(idx)
+end
+
+---@param target buffer_chat.AnimTarget
+---@param line string
+---@param frame integer
+---@param now_ns integer
+---@return { row: integer, col: integer, opts: table }[]
+function M.build_animation_extmarks(target, line, frame, now_ns)
+  local marks = {}
+  local line_len = #line
+  if line_len == 0 then
+    return marks
+  end
+
+  local spinner = M.SPINNER_FRAMES[(frame % #M.SPINNER_FRAMES) + 1]
+  local is_tool = (target.kind == "tool")
+  local ramp_prefix = is_tool and "BufferChatToolShimmer" or "BufferChatThinkingShimmer"
+  local spinner_hl = is_tool and "BufferChatToolSpinner" or (ramp_prefix .. tostring(SHIMMER_STOPS))
+
+  if target.spinner_col ~= nil and target.spinner_col >= 0 and target.spinner_col <= line_len then
+    marks[#marks + 1] = {
+      row = target.row,
+      col = target.spinner_col,
+      opts = {
+        virt_text = { { spinner .. " ", spinner_hl } },
+        virt_text_pos = "inline",
+        priority = 260,
+      },
+    }
+  end
+
+  local col_start = math.max(0, target.col_start or 0)
+  local col_end = math.min(line_len, target.col_end or line_len)
+  if col_end > col_start then
+    local slice = line:sub(col_start + 1, col_end)
+    local char_spans = {}
+    local i = 1
+    while i <= #slice do
+      local b = slice:byte(i)
+      local char_len = 1
+      if b >= 0xF0 then
+        char_len = 4
+      elseif b >= 0xE0 then
+        char_len = 3
+      elseif b >= 0xC0 then
+        char_len = 2
+      end
+      local next_i = math.min(#slice + 1, i + char_len)
+      char_spans[#char_spans + 1] = { col_start + i - 1, col_start + next_i - 1 }
+      i = next_i
+    end
+    local count = #char_spans
+    for ci, span in ipairs(char_spans) do
+      marks[#marks + 1] = {
+        row = target.row,
+        col = span[1],
+        opts = {
+          end_row = target.row,
+          end_col = span[2],
+          hl_group = shimmer_group(ramp_prefix, ci - 1, count, frame),
+          priority = 250,
+        },
+      }
+    end
+  end
+
+  local virt_eol = {}
+  if type(target.started_ns) == "number" and now_ns > target.started_ns then
+    local elapsed = (now_ns - target.started_ns) / 1e9
+    if elapsed >= 0.3 then
+      virt_eol[#virt_eol + 1] = { string.format("  %.1fs", elapsed), "BufferChatMuted" }
+    end
+  end
+  if is_tool then
+    local bar = M.TOOL_BAR_FRAMES[(math.floor(frame / 2) % #M.TOOL_BAR_FRAMES) + 1]
+    local bar_hl = ramp_prefix .. tostring(((frame % 2 == 0) and SHIMMER_STOPS or (SHIMMER_STOPS - 1)))
+    virt_eol[#virt_eol + 1] = { "  " .. bar, bar_hl }
+  end
+  if #virt_eol > 0 then
+    marks[#marks + 1] = {
+      row = target.row,
+      col = 0,
+      opts = {
+        virt_text = virt_eol,
+        virt_text_pos = "eol",
+        priority = 250,
+      },
+    }
+  end
+
+  return marks
 end
 
 function M.setup_highlights()
@@ -592,8 +1116,12 @@ function M.setup_highlights()
     BufferChatRoleUser = { link = "Function" },
     BufferChatRoleAssistant = { link = "Keyword" },
     BufferChatThought = { link = "Comment" },
+    BufferChatThoughtHeader = { link = "SpecialComment" },
+    BufferChatThoughtBorder = { link = "NonText" },
+    BufferChatThinking = { link = "DiagnosticInfo" },
     BufferChatToolOk = { link = "DiagnosticOk" },
     BufferChatToolRunning = { link = "DiagnosticInfo" },
+    BufferChatToolSpinner = { link = "Special" },
     BufferChatShell = { link = "Special" },
     BufferChatPath = { link = "Directory" },
     BufferChatPermission = { link = "DiagnosticWarn" },
@@ -605,6 +1133,41 @@ function M.setup_highlights()
   for name, spec in pairs(defs) do
     spec.default = true
     vim.api.nvim_set_hl(0, name, spec)
+  end
+
+  local muted_fg = resolve_hl_fg("BufferChatMuted") or resolve_hl_fg("Comment")
+  local think_fg = resolve_hl_fg("BufferChatThinking") or resolve_hl_fg("DiagnosticInfo")
+  local tool_fg = resolve_hl_fg("BufferChatToolRunning") or resolve_hl_fg("DiagnosticInfo")
+  local accent_fg = resolve_hl_fg("BufferChatToolSpinner") or resolve_hl_fg("Special")
+  local normal_fg = resolve_hl_fg("Normal")
+
+  local think_peak = (accent_fg and normal_fg) and blend_rgb(accent_fg, normal_fg, 0.35) or (accent_fg or normal_fg)
+  local tool_peak = (tool_fg and normal_fg) and blend_rgb(tool_fg, normal_fg, 0.5) or (accent_fg or normal_fg)
+
+  set_shimmer_ramp(
+    "BufferChatThinkingShimmer",
+    muted_fg,
+    think_fg,
+    think_peak,
+    { "Comment", "Comment", "DiagnosticInfo", "Special", "Title" }
+  )
+  set_shimmer_ramp(
+    "BufferChatToolShimmer",
+    muted_fg or tool_fg,
+    tool_fg,
+    tool_peak,
+    { "Comment", "DiagnosticInfo", "DiagnosticInfo", "Function", "Special" }
+  )
+
+  if not hl_autocmd_registered then
+    hl_autocmd_registered = true
+    local group = vim.api.nvim_create_augroup("BufferChatHighlights", { clear = true })
+    vim.api.nvim_create_autocmd("ColorScheme", {
+      group = group,
+      callback = function()
+        M.setup_highlights()
+      end,
+    })
   end
 end
 

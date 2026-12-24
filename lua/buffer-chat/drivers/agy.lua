@@ -1,23 +1,28 @@
-local transport_mod = require("buffer-chat.transport")
+local jsonrpc_mod = require("buffer-chat.jsonrpc")
 local util = require("buffer-chat.util")
 
 local M = {}
 
+local PROTOCOL_VERSION = 1
+
+local DEFAULT_MODE = "auto"
+
 local DEFAULT_MODES = {
-  { value = "auto", name = "Auto", description = "Automatically execute actions when allowed." },
-  { value = "accept-edits", name = "Accept Edits", description = "Auto-accept file edits." },
-  { value = "plan", name = "Plan", description = "Plan before making edits." },
+  { id = "default", name = "Default", description = "Ask before edits and commands, per your permission settings." },
+  { id = "accept-edits", name = "Accept edits", description = "Approve file edits in the workspace without asking." },
+  { id = "auto", name = "Auto", description = "Approve edits and safe commands; ask before irreversible actions." },
+  { id = "plan", name = "Plan", description = "Plan carefully before executing a task." },
 }
 
 ---@param cfg table
----@param state { mode?: string, model?: string, effort?: string, conversation_id?: string }
+---@param override_cmd? string[]
 ---@return string[]
-local function build_cmd(cfg, state)
-  local base_cmd = (type(cfg.cmd) == "table" and #cfg.cmd > 0) and vim.deepcopy(cfg.cmd)
-    or { "agy", "--input-format", "stream-json", "--output-format", "stream-json" }
-  local cmd = vim.deepcopy(base_cmd)
+local function build_cmd(cfg, override_cmd)
+  if type(override_cmd) == "table" and #override_cmd > 0 then
+    return vim.deepcopy(override_cmd)
+  end
   local is_custom = type(cfg.cmd) == "table" and #cfg.cmd > 0
-
+  local cmd = is_custom and vim.deepcopy(cfg.cmd) or { "agy", "acp", "--stdio" }
   if not is_custom then
     if cfg.sandbox == true then
       cmd[#cmd + 1] = "--sandbox"
@@ -29,18 +34,6 @@ local function build_cmd(cfg, state)
       cmd[#cmd + 1] = "--agent"
       cmd[#cmd + 1] = cfg.agent
     end
-    if type(state.mode) == "string" and state.mode ~= "" then
-      cmd[#cmd + 1] = "--mode"
-      cmd[#cmd + 1] = state.mode
-    end
-    if type(state.model) == "string" and state.model ~= "" then
-      cmd[#cmd + 1] = "--model"
-      cmd[#cmd + 1] = state.model
-    end
-    if type(state.effort) == "string" and state.effort ~= "" then
-      cmd[#cmd + 1] = "--effort"
-      cmd[#cmd + 1] = state.effort
-    end
     if type(cfg.add_dirs) == "table" then
       for _, dir in ipairs(cfg.add_dirs) do
         if type(dir) == "string" and dir ~= "" then
@@ -49,12 +42,7 @@ local function build_cmd(cfg, state)
         end
       end
     end
-    if type(state.conversation_id) == "string" and state.conversation_id ~= "" then
-      cmd[#cmd + 1] = "--conversation"
-      cmd[#cmd + 1] = state.conversation_id
-    end
   end
-
   if type(cfg.args) == "table" then
     for _, arg in ipairs(cfg.args) do
       cmd[#cmd + 1] = tostring(arg)
@@ -63,224 +51,449 @@ local function build_cmd(cfg, state)
   return cmd
 end
 
----@param state { mode?: string, model?: string, effort?: string }
----@return table[]
-local function build_config_options(state)
-  return {
-    {
-      id = "mode",
-      name = "Mode",
-      category = "mode",
-      type = "select",
-      currentValue = state.mode or "auto",
-      options = DEFAULT_MODES,
-    },
-  }
-end
-
----@param path string
----@param cwd? string
+---@param status? string
 ---@return string
-local function shorten_path(path, cwd)
-  if type(cwd) == "string" and cwd ~= "" then
-    local norm_cwd = cwd:gsub("/+$", "")
-    local prefix = norm_cwd .. "/"
-    if path:sub(1, #prefix) == prefix then
-      return path:sub(#prefix + 1)
-    end
-  end
-  return path
-end
-
----@param name? string
----@return string
-local function infer_tool_kind(name)
-  if name == "read_file" or name == "grep_search" or name == "find_by_name" or name == "list_dir" then
-    return "read"
-  elseif name == "write_file" or name == "edit_file" or name == "multi_replace_file_content" then
-    return "edit"
-  elseif name == "run_command" or name == "command_status" then
-    return "execute"
-  end
-  return "other"
-end
-
----@param name? string
----@param input? any
----@param cwd? string
----@return string
-local function format_tool_title(name, input, cwd)
-  local tool = tostring(name or "tool")
-  if type(input) ~= "table" then
-    return tool
-  end
-  local path = input.Path or input.path or input.file_path
-  if type(path) == "string" and path ~= "" then
-    local display = shorten_path(path, cwd)
-    local sl = tonumber(input.StartLine or input.start_line)
-    local el = tonumber(input.EndLine or input.end_line)
-    if sl and el then
-      display = string.format("%s:L%d-L%d", display, sl, el)
-    elseif sl then
-      display = string.format("%s:L%d", display, sl)
-    end
-    return tool .. " " .. display
-  end
-  local cmd = input.CommandLine or input.command
-  if type(cmd) == "string" and cmd ~= "" then
-    local c = cmd:gsub("[\r\n]+", " ")
-    if #c > 60 then
-      c = c:sub(1, 57) .. "..."
-    end
-    return tool .. ": " .. c
-  end
-  if type(input.toolSummary) == "string" and input.toolSummary ~= "" then
-    return tool .. ": " .. input.toolSummary
-  end
-  local query = input.query or input.Query or input.pattern or input.Pattern
-  if type(query) == "string" and query ~= "" then
-    local q = query:gsub("[\r\n]+", " ")
-    if #q > 60 then
-      q = q:sub(1, 57) .. "..."
-    end
-    return tool .. " " .. q
-  end
-  return tool
-end
-
----@param name? string
----@param input? any
----@param cwd? string
----@return table[]?
-local function extract_tool_content(name, input, cwd)
-  if type(input) ~= "table" then
-    return nil
-  end
-  local raw_path = input.Path or input.path or input.file_path
-  local path = (type(raw_path) == "string" and raw_path ~= "") and shorten_path(raw_path, cwd) or "file"
-  local items = {}
-
-  if name == "write_file" or (input.Content ~= nil or input.content ~= nil) then
-    local content = input.Content
-    if content == nil then
-      content = input.content
-    end
-    if type(content) == "string" and content ~= "" then
-      items[#items + 1] = {
-        type = "diff",
-        path = path,
-        oldText = "",
-        newText = content,
-      }
-      return items
-    end
-  end
-
-  if type(input.Edits) == "table" and #input.Edits > 0 then
-    for _, e in ipairs(input.Edits) do
-      if type(e) == "table" then
-        items[#items + 1] = {
-          type = "diff",
-          path = path,
-          oldText = tostring(e.Target or e.target or e.old_text or e.old_string or ""),
-          newText = tostring(e.Replacement or e.replacement or e.new_text or e.new_string or ""),
-        }
-      end
-    end
-    if #items > 0 then
-      return items
-    end
-  end
-
-  local old_text = input.Target or input.target or input.old_text or input.old_string
-  local new_text = input.Replacement or input.replacement or input.new_text or input.new_string
-  if old_text ~= nil or new_text ~= nil then
-    items[#items + 1] = {
-      type = "diff",
-      path = path,
-      oldText = old_text ~= nil and tostring(old_text) or "",
-      newText = new_text ~= nil and tostring(new_text) or "",
-    }
-    return items
-  end
-
-  return nil
-end
-
----@param input? any
----@param cwd? string
----@return table[]?
-local function extract_tool_locations(input, cwd)
-  if type(input) ~= "table" then
-    return nil
-  end
-  local path = input.Path or input.path or input.file_path
-  if type(path) ~= "string" or path == "" then
-    return nil
-  end
-  return {
-    {
-      path = shorten_path(path, cwd),
-      line = tonumber(input.StartLine or input.start_line),
-    },
-  }
-end
-
----@param v any
----@return boolean
-local function has_error_value(v)
-  return v ~= nil and v ~= vim.NIL and v ~= false and v ~= ""
-end
-
----@param state_str? string
----@return string
-local function map_step_status(state_str)
-  local s = type(state_str) == "string" and state_str:upper() or ""
-  if s == "DONE" or s == "COMPLETED" then
+local function normalize_status(status)
+  local s = type(status) == "string" and status:lower() or ""
+  if s == "completed" or s == "done" then
     return "completed"
-  elseif s == "ERROR" or s == "FAILED" or s == "CANCELLED" or s == "CANCELED" then
+  elseif s == "failed" or s == "error" or s == "cancelled" or s == "canceled" or s == "declined" then
     return "failed"
-  elseif s == "ACTIVE" or s == "RUNNING" or s == "IN_PROGRESS" then
+  elseif s == "in_progress" or s == "inprogress" or s == "running" or s == "active" then
     return "in_progress"
   end
   return "pending"
 end
 
----@param step_type? string
----@return boolean
-local function is_thought_step(step_type)
-  local s = type(step_type) == "string" and step_type:lower() or ""
-  return s == "thought" or s == "thinking" or s == "reasoning"
+---@param content any
+---@return string
+local function extract_text_content(content)
+  if type(content) == "string" then
+    return content
+  end
+  if type(content) ~= "table" then
+    return ""
+  end
+  if type(content.text) == "string" then
+    return content.text
+  end
+  local parts = {}
+  for _, item in ipairs(content) do
+    if type(item) == "string" then
+      parts[#parts + 1] = item
+    elseif type(item) == "table" and type(item.text) == "string" then
+      parts[#parts + 1] = item.text
+    end
+  end
+  return table.concat(parts, "")
 end
 
----@param items any
----@param default_skill boolean
----@return table[]
-local function normalize_command_list(items, default_skill)
+---@param locations any
+---@param cwd? string
+---@return table[]?
+local function normalize_locations(locations, cwd)
+  if type(locations) ~= "table" or #locations == 0 then
+    return nil
+  end
   local out = {}
-  if type(items) ~= "table" then
+  for _, loc in ipairs(locations) do
+    if type(loc) == "table" and type(loc.path) == "string" and loc.path ~= "" then
+      out[#out + 1] = {
+        path = util.shorten_path(loc.path, cwd),
+        line = tonumber(loc.line),
+      }
+    end
+  end
+  return #out > 0 and out or nil
+end
+
+---@param content any
+---@param cwd? string
+---@return table[]?
+local function normalize_tool_content(content, cwd)
+  if type(content) ~= "table" or #content == 0 then
+    return nil
+  end
+  local out = {}
+  for _, item in ipairs(content) do
+    if type(item) == "table" then
+      if item.type == "diff" then
+        out[#out + 1] = {
+          type = "diff",
+          path = util.shorten_path(tostring(item.path or "file"), cwd),
+          oldText = item.oldText ~= nil and tostring(item.oldText) or "",
+          newText = item.newText ~= nil and tostring(item.newText) or "",
+        }
+      elseif item.type == "content" and type(item.content) == "table" and type(item.content.text) == "string" then
+        out[#out + 1] = {
+          type = "content",
+          content = { type = "text", text = item.content.text },
+        }
+      elseif item.type == "terminal" then
+        out[#out + 1] = item
+      else
+        out[#out + 1] = item
+      end
+    end
+  end
+  return #out > 0 and out or nil
+end
+
+---@param cmds any
+---@return table[]
+local function normalize_commands(cmds)
+  local out = {}
+  if type(cmds) ~= "table" then
     return out
   end
-  for _, item in ipairs(items) do
-    if type(item) == "string" and item ~= "" then
-      out[#out + 1] = {
-        name = item,
-        source = default_skill and "skill" or "cli",
-        is_skill = default_skill,
-      }
-    elseif type(item) == "table" and type(item.name) == "string" and item.name ~= "" then
-      local hint = item.argumentHint
-      if type(hint) ~= "string" or hint == "" then
-        hint = item.argument_hint
+  for _, c in ipairs(cmds) do
+    if type(c) == "table" and type(c.name) == "string" and c.name ~= "" then
+      local hint = nil
+      if type(c.input) == "table" and type(c.input.hint) == "string" and c.input.hint ~= "" then
+        hint = c.input.hint
+      elseif type(c.argument_hint) == "string" and c.argument_hint ~= "" then
+        hint = c.argument_hint
+      elseif type(c.argumentHint) == "string" and c.argumentHint ~= "" then
+        hint = c.argumentHint
       end
       out[#out + 1] = {
-        name = item.name,
-        description = (type(item.description) == "string" and item.description ~= "") and item.description or nil,
-        argument_hint = (type(hint) == "string" and hint ~= "") and hint or nil,
-        path = (type(item.path) == "string" and item.path ~= "") and item.path or nil,
-        scope = (type(item.scope) == "string" and item.scope ~= "") and item.scope or nil,
-        source = default_skill and "skill" or "cli",
-        is_skill = default_skill or item.is_skill == true,
+        name = c.name,
+        description = (type(c.description) == "string" and c.description ~= "") and c.description or nil,
+        argument_hint = hint,
+        source = "acp",
+        is_skill = c.is_skill == true,
+      }
+    elseif type(c) == "string" and c ~= "" then
+      out[#out + 1] = {
+        name = c,
+        source = "acp",
+        is_skill = false,
+      }
+    end
+  end
+  return out
+end
+
+---@param config_options table[]?
+---@param modes table?
+---@return table?
+local function normalize_modes(modes, config_options)
+  if type(modes) == "table" and type(modes.availableModes) == "table" and #modes.availableModes > 0 then
+    return modes
+  end
+  for _, opt in ipairs(config_options or {}) do
+    if type(opt) == "table" and (opt.category == "mode" or opt.id == "mode") and type(opt.options) == "table" then
+      local avail = {}
+      for _, o in ipairs(opt.options) do
+        if type(o) == "table" and (o.value or o.id) then
+          avail[#avail + 1] = {
+            id = tostring(o.value or o.id),
+            name = tostring(o.name or o.label or o.value or o.id),
+            description = o.description,
+          }
+        end
+      end
+      if #avail > 0 then
+        return {
+          currentModeId = opt.currentValue or avail[1].id,
+          availableModes = avail,
+        }
+      end
+    end
+  end
+  return {
+    currentModeId = DEFAULT_MODE,
+    availableModes = vim.deepcopy(DEFAULT_MODES),
+  }
+end
+
+---@param config_options table[]?
+---@param id_or_cat string
+---@return table?
+local function find_config_option(config_options, id_or_cat)
+  for _, opt in ipairs(config_options or {}) do
+    if type(opt) == "table" and (opt.id == id_or_cat or opt.category == id_or_cat) then
+      return opt
+    end
+  end
+  return nil
+end
+
+---@param usage any
+---@param extra? table
+---@return table?
+local function normalize_usage(usage, extra)
+  if type(usage) ~= "table" then
+    return nil
+  end
+  extra = type(extra) == "table" and extra or {}
+  local input_tokens = tonumber(usage.inputTokens or usage.input_tokens or usage.promptTokens or usage.prompt_tokens)
+  local output_tokens = tonumber(usage.outputTokens or usage.output_tokens or usage.completionTokens or usage.completion_tokens)
+  local total = tonumber(usage.used or usage.totalTokens or usage.total_tokens)
+  if not total and (input_tokens or output_tokens) then
+    total = (input_tokens or 0) + (output_tokens or 0)
+  end
+  local size = tonumber(usage.size or usage.contextWindow or usage.context_window or usage.modelContextWindow or usage.model_context_window)
+  local cost = nil
+  if type(usage.cost) == "number" then
+    cost = usage.cost
+  elseif type(usage.cost) == "table" and type(usage.cost.amount) == "number" then
+    cost = usage.cost.amount
+  elseif type(usage.total_cost_usd) == "number" then
+    cost = usage.total_cost_usd
+  end
+  local duration_ms = tonumber(extra.duration_ms or extra.durationMs or usage.duration_ms or usage.durationMs)
+  return {
+    type = "usage",
+    used = total,
+    size = size,
+    cost = cost,
+    duration_ms = duration_ms,
+    input_tokens = input_tokens,
+    output_tokens = output_tokens,
+    cache_read_tokens = tonumber(usage.cachedReadTokens or usage.cache_read_tokens or usage.cacheReadInputTokens),
+    cache_creation_tokens = tonumber(usage.cachedWriteTokens or usage.cache_creation_tokens or usage.cacheCreationInputTokens),
+  }
+end
+
+---@param a string
+---@param b string
+---@return boolean
+local function natural_less(a, b)
+  local ia, ib = 1, 1
+  local la, lb = #a, #b
+  while ia <= la and ib <= lb do
+    local da_s, da_e = a:find("^%d+", ia)
+    local db_s, db_e = b:find("^%d+", ib)
+    if da_s and db_s then
+      local na = tonumber(a:sub(da_s, da_e)) or 0
+      local nb = tonumber(b:sub(db_s, db_e)) or 0
+      if na ~= nb then
+        return na < nb
+      end
+      if (da_e - da_s) ~= (db_e - db_s) then
+        return (da_e - da_s) < (db_e - db_s)
+      end
+      ia = da_e + 1
+      ib = db_e + 1
+    else
+      local ca = a:byte(ia)
+      local cb = b:byte(ib)
+      if ca ~= cb then
+        return ca < cb
+      end
+      ia = ia + 1
+      ib = ib + 1
+    end
+  end
+  return la < lb
+end
+
+---@param schema table
+---@param message? string
+---@return table[]
+local function normalize_elicitation_schema(schema, message)
+  local out = {}
+  if type(schema) ~= "table" or type(schema.properties) ~= "table" then
+    return out
+  end
+
+  local required_order = {}
+  local required_set = {}
+  if type(schema.required) == "table" then
+    for idx, key in ipairs(schema.required) do
+      if type(key) == "string" and key ~= "" then
+        required_order[key] = idx
+        required_set[key] = true
+      end
+    end
+  end
+
+  local keys = {}
+  for k, v in pairs(schema.properties) do
+    if type(k) == "string" and type(v) == "table" then
+      keys[#keys + 1] = k
+    end
+  end
+
+  local function sort_rank(k)
+    local prop = schema.properties[k]
+    if type(prop) == "table" then
+      local explicit = tonumber(prop.propertyOrder or prop.order)
+      if explicit then
+        return 0, explicit, k
+      end
+    end
+    if required_order[k] then
+      return 1, required_order[k], k
+    end
+    for req_key, idx in pairs(required_order) do
+      if k:sub(1, #req_key + 1) == (req_key .. "_") or k:sub(1, #req_key + 1) == (req_key .. "-") then
+        return 1, idx + 0.5, k
+      end
+    end
+    return 2, 0, k
+  end
+
+  table.sort(keys, function(a, b)
+    local ga, ra = sort_rank(a)
+    local gb, rb = sort_rank(b)
+    if ga ~= gb then
+      return ga < gb
+    end
+    if ra ~= rb then
+      return ra < rb
+    end
+    return natural_less(a, b)
+  end)
+
+  ---@param list table
+  ---@param opts table[]
+  ---@return boolean is_other
+  local function append_choice_branches(list, opts)
+    local is_other = false
+    for _, branch in ipairs(list) do
+      if type(branch) == "table" then
+        if branch.const ~= nil then
+          opts[#opts + 1] = {
+            label = tostring(branch.title or branch.label or branch.const),
+            value = branch.const,
+            description = (type(branch.description) == "string" and branch.description ~= "") and branch.description or nil,
+          }
+        elseif type(branch.enum) == "table" and #branch.enum == 1 then
+          local v = branch.enum[1]
+          opts[#opts + 1] = {
+            label = tostring(branch.title or branch.label or v),
+            value = v,
+            description = (type(branch.description) == "string" and branch.description ~= "") and branch.description or nil,
+          }
+        elseif branch.type == "string" then
+          is_other = true
+        end
+      end
+    end
+    return is_other
+  end
+
+  ---@param enum_list table
+  ---@param enum_names? table
+  ---@param opts table[]
+  local function append_enum_options(enum_list, enum_names, opts)
+    for i, v in ipairs(enum_list) do
+      local lbl = (type(enum_names) == "table" and enum_names[i] ~= nil) and tostring(enum_names[i]) or tostring(v)
+      opts[#opts + 1] = {
+        label = lbl,
+        value = v,
+      }
+    end
+  end
+
+  local only_one = (#keys == 1)
+  for _, key in ipairs(keys) do
+    local prop = schema.properties[key]
+    local ftype = type(prop.type) == "string" and prop.type or nil
+    local opts = {}
+    local is_multi = false
+    local is_other = false
+
+    if ftype == "array" then
+      is_multi = true
+      local items = type(prop.items) == "table" and prop.items or {}
+      if type(items.anyOf) == "table" then
+        is_other = append_choice_branches(items.anyOf, opts) or is_other
+      elseif type(items.oneOf) == "table" then
+        is_other = append_choice_branches(items.oneOf, opts) or is_other
+      elseif type(items.enum) == "table" then
+        append_enum_options(items.enum, items.enumNames, opts)
+      end
+    elseif ftype == "boolean" then
+      opts = {
+        { label = "Yes (true)", value = true },
+        { label = "No (false)", value = false },
+      }
+      if prop.default == false then
+        opts = {
+          { label = "No (false) (default)", value = false },
+          { label = "Yes (true)", value = true },
+        }
+      elseif prop.default == true then
+        opts[1].label = "Yes (true) (default)"
+      end
+    else
+      if type(prop.oneOf) == "table" then
+        is_other = append_choice_branches(prop.oneOf, opts) or is_other
+      elseif type(prop.anyOf) == "table" then
+        is_other = append_choice_branches(prop.anyOf, opts) or is_other
+      elseif type(prop.enum) == "table" then
+        append_enum_options(prop.enum, prop.enumNames, opts)
+      end
+    end
+
+    local q_text = nil
+    if type(prop.title) == "string" and prop.title ~= "" then
+      q_text = prop.title
+    elseif type(prop.description) == "string" and prop.description ~= "" then
+      q_text = prop.description
+    elseif only_one and type(message) == "string" and message ~= "" then
+      q_text = message
+    else
+      q_text = key
+    end
+
+    local desc = (type(prop.description) == "string" and prop.description ~= "" and prop.description ~= q_text)
+      and prop.description or nil
+
+    out[#out + 1] = {
+      id = key,
+      header = (type(prop.title) == "string" and prop.title ~= "") and prop.title or nil,
+      question = q_text,
+      description = desc,
+      options = opts,
+      is_other = is_other,
+      is_multi_select = is_multi,
+      value_type = ftype,
+      required = required_set[key] == true,
+      default = prop.default,
+      min_items = tonumber(prop.minItems),
+      max_items = tonumber(prop.maxItems),
+      minimum = tonumber(prop.minimum),
+      maximum = tonumber(prop.maximum),
+    }
+  end
+
+  return out
+end
+
+---@param raw any
+---@return table[]
+local function normalize_questions(raw)
+  local out = {}
+  if type(raw) ~= "table" then
+    return out
+  end
+  for i, q in ipairs(raw) do
+    if type(q) == "table" then
+      local opts = {}
+      if type(q.options) == "table" then
+        for _, o in ipairs(q.options) do
+          if type(o) == "table" then
+            opts[#opts + 1] = {
+              label = tostring(o.label or o.name or o.value or ""),
+              value = o.value ~= nil and tostring(o.value) or nil,
+              description = (type(o.description) == "string" and o.description ~= "") and o.description or nil,
+            }
+          elseif type(o) == "string" then
+            opts[#opts + 1] = { label = o, value = o }
+          end
+        end
+      end
+      out[#out + 1] = {
+        id = tostring(q.id or q.question or ("q" .. tostring(i))),
+        header = (type(q.header) == "string" and q.header ~= "") and q.header or nil,
+        question = tostring(q.question or q.header or ("Question " .. tostring(i))),
+        options = opts,
+        is_other = q.isOther == true or q.is_other == true,
+        is_multi_select = q.isMultiSelect == true or q.is_multi_select == true or q.multiSelect == true,
       }
     end
   end
@@ -351,6 +564,430 @@ function M.list_models(resolved, cwd, cb)
   end
 end
 
+---@return table
+local function build_initialize_params()
+  return {
+    protocolVersion = PROTOCOL_VERSION,
+    clientCapabilities = {
+      elicitation = {
+        form = vim.empty_dict(),
+      },
+    },
+    clientInfo = { name = "buffer-chat", version = "0.1.0" },
+  }
+end
+
+---@param list_res any
+---@param cwd string
+---@return table[]
+local function normalize_sessions_list(list_res, cwd)
+  local sessions = {}
+  local raw_sessions = (type(list_res) == "table" and type(list_res.sessions) == "table") and list_res.sessions or {}
+  for _, s in ipairs(raw_sessions) do
+    if type(s) == "table" and type(s.sessionId) == "string" and s.sessionId ~= "" then
+      local updated = s.updatedAt or s.updated_at or ""
+      if type(updated) == "string" then
+        updated = updated:gsub("T", " "):gsub("Z$", ""):sub(1, 16)
+      else
+        updated = ""
+      end
+      sessions[#sessions + 1] = {
+        session_id = s.sessionId,
+        title = (type(s.title) == "string" and s.title ~= "") and s.title or s.sessionId,
+        cwd = s.cwd or cwd,
+        updated_at = updated,
+      }
+    end
+  end
+  table.sort(sessions, function(a, b)
+    local ta = a.updated_at or ""
+    local tb = b.updated_at or ""
+    if ta ~= tb then
+      return ta > tb
+    end
+    return a.session_id < b.session_id
+  end)
+  return sessions
+end
+
+---@param client buffer_chat.JsonRpcClient
+---@param capabilities table
+---@param cwd string
+---@param ttl_ms? integer
+---@return table
+local function create_warm_client(client, capabilities, cwd, ttl_ms)
+  local closed = false
+  local adopted = false
+  local timer = nil
+
+  local function clear_timer()
+    if timer then
+      local t = timer
+      timer = nil
+      pcall(function()
+        t:stop()
+        t:close()
+      end)
+    end
+  end
+
+  local handle
+  handle = {
+    adapter = "agy",
+    cwd = cwd,
+    is_running = function()
+      return not closed and not adopted and client:is_running()
+    end,
+    adopt = function()
+      if closed or adopted then
+        return nil
+      end
+      clear_timer()
+      adopted = true
+      if not client:is_running() then
+        closed = true
+        return nil
+      end
+      return {
+        client = client,
+        capabilities = capabilities,
+      }
+    end,
+    discard = function()
+      if closed or adopted then
+        return
+      end
+      closed = true
+      clear_timer()
+      client:set_handlers({
+        on_notification = false,
+        on_request = false,
+        on_stderr = false,
+        on_exit = false,
+      })
+      client:stop()
+    end,
+  }
+
+  client:set_handlers({
+    on_exit = function()
+      if not adopted then
+        closed = true
+        clear_timer()
+      end
+    end,
+  })
+
+  if ttl_ms and ttl_ms > 0 then
+    timer = vim.uv.new_timer()
+    if timer then
+      timer:start(ttl_ms, 0, function()
+        vim.schedule(function()
+          handle:discard()
+        end)
+      end)
+    end
+  end
+
+  return handle
+end
+
+---@param pcfg table
+---@param cmd? string[]
+---@return string?
+local function resolve_agy_settings_path(pcfg, cmd)
+  if type(pcfg) == "table" and type(pcfg.settings_path) == "string" and pcfg.settings_path ~= "" then
+    return vim.fn.expand(pcfg.settings_path)
+  end
+  local gemini_dir = ".gemini"
+  local app_data_dir = "antigravity-cli"
+  local cli_dir_name = nil
+
+  local function scan_args(list)
+    if type(list) ~= "table" then
+      return
+    end
+    local i = 1
+    while i <= #list do
+      local a = tostring(list[i] or "")
+      local k, v = a:match("^(%-%-[%w_%-]+)=(.+)$")
+      if not k then
+        k = a
+        v = list[i + 1] and tostring(list[i + 1]) or nil
+      end
+      if k == "--gemini-dir" or k == "--gemini_dir" then
+        if v and v ~= "" then
+          gemini_dir = v
+        end
+        if not a:find("=", 1, true) then
+          i = i + 1
+        end
+      elseif k == "--app-data-dir" or k == "--app_data_dir" then
+        if v and v ~= "" then
+          app_data_dir = v
+        end
+        if not a:find("=", 1, true) then
+          i = i + 1
+        end
+      elseif k == "--cli_dir_name" or k == "--cli-dir-name" then
+        if v and v ~= "" then
+          cli_dir_name = v
+        end
+        if not a:find("=", 1, true) then
+          i = i + 1
+        end
+      end
+      i = i + 1
+    end
+  end
+
+  scan_args(cmd)
+  scan_args(type(pcfg) == "table" and pcfg.args or nil)
+
+  local home = (vim.uv and vim.uv.os_homedir and vim.uv.os_homedir()) or vim.env.HOME
+  if type(home) ~= "string" or home == "" then
+    return nil
+  end
+  local base = gemini_dir:sub(1, 1) == "/" and gemini_dir or (home:gsub("/+$", "") .. "/" .. gemini_dir)
+  local app_base = app_data_dir:sub(1, 1) == "/" and app_data_dir or (base:gsub("/+$", "") .. "/" .. app_data_dir)
+  if cli_dir_name and cli_dir_name ~= "" then
+    app_base = app_base:gsub("/+$", "") .. "/" .. cli_dir_name
+  end
+  return app_base:gsub("/+$", "") .. "/settings.json"
+end
+
+---@param path? string
+---@param cwd? string
+---@return string?
+local function resolve_abs_path(path, cwd)
+  if type(path) ~= "string" then
+    return nil
+  end
+  local p = vim.trim(path)
+  if p == "" or p:find("[\r\n%(%)]") then
+    return nil
+  end
+  if p:sub(1, 2) == "~/" or p == "~" then
+    p = vim.fn.expand(p)
+  elseif p:sub(1, 1) ~= "/" and type(cwd) == "string" and cwd ~= "" then
+    p = cwd:gsub("/+$", "") .. "/" .. p:gsub("^%./", "")
+  end
+  if #p > 1 then
+    p = p:gsub("/+$", "")
+  end
+  return p
+end
+
+---@param raw_url? string
+---@param keep_localhost_port boolean
+---@return string?
+local function extract_url_host(raw_url, keep_localhost_port)
+  if type(raw_url) ~= "string" then
+    return nil
+  end
+  local u = vim.trim(raw_url)
+  if u == "" or u:find("[\r\n%(%)%s]") then
+    return nil
+  end
+  local authority = u:match("^[%a][%w+.-]*://([^/%?#]+)") or u:match("^([^/%?#]+)")
+  if not authority or authority == "" then
+    return nil
+  end
+  authority = authority:gsub("^.-@", "")
+  local host_only = authority:gsub(":%d+$", "")
+  if host_only == "" then
+    return nil
+  end
+  if keep_localhost_port and (host_only == "localhost" or host_only == "127.0.0.1") then
+    return authority
+  end
+  return host_only
+end
+
+---@param tc table
+---@param cwd? string
+---@return string? rule
+---@return string? session_key
+local function derive_agy_permission_rule(tc, cwd)
+  if type(tc) ~= "table" then
+    return nil, nil
+  end
+  local raw_in = type(tc.rawInput) == "table" and tc.rawInput or (type(tc.args) == "table" and tc.args or {})
+  local tname = type(tc.name) == "string" and tc.name or ""
+  local tkind = type(tc.kind) == "string" and tc.kind or ""
+  local loc_path = type(tc.locations) == "table" and type(tc.locations[1]) == "table" and tc.locations[1].path or nil
+
+  local rule = nil
+
+  -- 1. MCP tool
+  if tkind == "mcp" or tname:match("^mcp__") or tname:match("^mcp_") or type(raw_in.ServerName) == "string" then
+    local target = nil
+    if type(raw_in.ServerName) == "string" and raw_in.ServerName ~= "" and type(raw_in.ToolName) == "string" and raw_in.ToolName ~= "" then
+      target = raw_in.ServerName .. "/" .. raw_in.ToolName
+    else
+      local srv, tl = tname:match("^mcp__([^_]+)__(.+)$")
+      if not srv then
+        srv, tl = tname:match("^mcp_([^_]+)_(.+)$")
+      end
+      if srv and tl then
+        target = srv .. "/" .. tl
+      elseif tkind == "mcp" and tname ~= "" then
+        target = tname:find("/", 1, true) and tname or tname:gsub("%.", "/", 1)
+      end
+    end
+    if target and not target:find("[\r\n%(%)%s]") then
+      rule = "mcp(" .. target .. ")"
+    end
+  end
+
+  -- 2. Shell command
+  if not rule and (tkind == "execute" or tname == "run_command" or type(raw_in.CommandLine) == "string" or type(raw_in.command) == "string") then
+    local cmd_str = raw_in.CommandLine or raw_in.command
+    if type(cmd_str) ~= "string" and type(tc.title) == "string" then
+      cmd_str = tc.title:gsub("^run_command:%s*", ""):gsub("^Command:%s*", ""):gsub("^Bash:%s*", "")
+    end
+    local prefix = util.extract_command_prefix(cmd_str)
+    if prefix then
+      rule = "command(" .. prefix .. ")"
+    end
+  end
+
+  -- 3. Web / Browser URL
+  if not rule and (
+    tname == "read_url_content"
+    or tname == "read_url"
+    or tname == "fetch_url"
+    or tname == "open_browser_url"
+    or tname == "execute_url"
+    or type(raw_in.Url) == "string"
+    or type(raw_in.url) == "string"
+  ) then
+    local url_str = raw_in.Url or raw_in.url
+    local is_exec = (tname == "open_browser_url" or tname == "execute_url")
+    local host = extract_url_host(url_str, is_exec)
+    if host then
+      rule = (is_exec and "execute_url(" or "read_url(") .. host .. ")"
+    end
+  end
+
+  -- 4. File write / edit
+  if not rule and (
+    tkind == "edit"
+    or tname == "write_file"
+    or tname == "edit_file"
+    or tname == "write_to_file"
+    or tname == "replace_file_content"
+    or tname == "multi_replace_file_content"
+  ) then
+    local p = raw_in.Path or raw_in.path or raw_in.file_path or raw_in.TargetFile or loc_path
+    local abs = resolve_abs_path(p, cwd)
+    if abs then
+      rule = "write_file(" .. abs .. ")"
+    end
+  end
+
+  -- 5. File read
+  if not rule and (
+    tkind == "read"
+    or tname == "read_file"
+    or tname == "view_file"
+    or tname == "view_file_outline"
+    or tname == "view_code_item"
+    or tname == "list_dir"
+    or tname == "find_by_name"
+    or tname == "grep_search"
+  ) then
+    local p = raw_in.Path or raw_in.path or raw_in.file_path or raw_in.AbsolutePath or raw_in.DirectoryPath or raw_in.SearchPath or loc_path
+    local abs = resolve_abs_path(p, cwd)
+    if abs then
+      rule = "read_file(" .. abs .. ")"
+    end
+  end
+
+  local session_key = rule
+  if not session_key then
+    if tname ~= "" then
+      session_key = "tool:" .. tname
+    elseif type(tc.title) == "string" and tc.title ~= "" then
+      session_key = "title:" .. tc.title
+    end
+  end
+  return rule, session_key
+end
+
+---@param settings_path? string
+---@param rule string
+---@return boolean ok
+---@return string? err
+local function persist_agy_allow_rule(settings_path, rule)
+  if type(settings_path) ~= "string" or settings_path == "" then
+    return false, "could not resolve agy settings.json path"
+  end
+
+  local data = vim.empty_dict()
+  if vim.fn.filereadable(settings_path) == 1 then
+    local ok_read, lines = pcall(vim.fn.readfile, settings_path)
+    if not ok_read or type(lines) ~= "table" then
+      return false, "failed to read " .. settings_path
+    end
+    local raw = vim.trim(table.concat(lines, "\n"))
+    if raw ~= "" then
+      local ok_dec, decoded = pcall(vim.json.decode, raw)
+      if not ok_dec or type(decoded) ~= "table" or (next(decoded) ~= nil and vim.islist(decoded)) then
+        return false, "invalid JSON object in " .. settings_path
+      end
+      data = decoded
+    end
+  end
+
+  if data.permissions == nil then
+    data.permissions = vim.empty_dict()
+  elseif type(data.permissions) ~= "table" or (next(data.permissions) ~= nil and vim.islist(data.permissions)) then
+    return false, "permissions field in " .. settings_path .. " is not an object"
+  end
+
+  if data.permissions.allow == nil then
+    data.permissions.allow = {}
+  elseif type(data.permissions.allow) ~= "table" then
+    return false, "permissions.allow in " .. settings_path .. " is not an array"
+  end
+
+  for _, existing in ipairs(data.permissions.allow) do
+    if existing == rule then
+      return true, nil
+    end
+  end
+  data.permissions.allow[#data.permissions.allow + 1] = rule
+
+  local encoded = util.pretty_json(data) .. "\n"
+  local dir = vim.fn.fnamemodify(settings_path, ":h")
+  if dir and dir ~= "" and vim.fn.isdirectory(dir) == 0 then
+    local ok_mk, mk_err = pcall(vim.fn.mkdir, dir, "p")
+    if not ok_mk then
+      return false, "failed to create directory " .. dir .. ": " .. tostring(mk_err)
+    end
+  end
+
+  local tmp_path = string.format("%s.tmp.%d.%d", settings_path, vim.fn.getpid(), vim.uv.hrtime())
+  local f, open_err = io.open(tmp_path, "wb")
+  if not f then
+    return false, "failed to open temp file: " .. tostring(open_err)
+  end
+  local ok_write, write_err = f:write(encoded)
+  f:close()
+  if not ok_write then
+    pcall(vim.uv.fs_unlink, tmp_path)
+    return false, "failed to write temp file: " .. tostring(write_err)
+  end
+  pcall(vim.uv.fs_chmod, tmp_path, tonumber("600", 8))
+  local ok_ren, ren_err = vim.uv.fs_rename(tmp_path, settings_path)
+  if not ok_ren then
+    pcall(vim.uv.fs_unlink, tmp_path)
+    return false, "failed to replace " .. settings_path .. ": " .. tostring(ren_err)
+  end
+  return true, nil
+end
+
 ---@class buffer_chat.AgyDriver
 local AgyDriver = {}
 AgyDriver.__index = AgyDriver
@@ -359,30 +996,34 @@ AgyDriver.__index = AgyDriver
 ---@return buffer_chat.AgyDriver
 function M.new(opts)
   local pcfg = opts.provider_cfg or {}
-  local state = {
-    mode = pcfg.mode or pcfg.initial_mode,
-    model = pcfg.model,
-    effort = pcfg.effort,
-    conversation_id = nil,
-  }
   local bin = (type(opts.cmd) == "table" and opts.cmd[1]) or "agy"
   return setmetatable({
     _opts = opts,
     _pcfg = pcfg,
-    _state = state,
+    _client = nil,
+    _warm_client = opts.warm_client,
+    _session_id = nil,
+    _capabilities = {},
+    _modes = nil,
+    _models = nil,
+    _config_options = {},
     _available_models = vim.deepcopy(cached_models[bin] or {}),
-    _transport = nil,
-    _active_turn_cb = nil,
-    _turn_streamed_text = false,
-    _streamed_thought_steps = {},
-    _seen_tool_steps = {},
-    _cancelling = false,
-    _restarting = false,
+    _state = {
+      mode = pcfg.mode or pcfg.initial_mode,
+      model = pcfg.model,
+      effort = pcfg.effort,
+    },
+    _always_allowed_rules = {},
+    _loading_session = false,
+    _stopping = false,
   }, AgyDriver)
 end
 
 ---@return table?
 function AgyDriver:_build_models()
+  if type(self._models) == "table" and type(self._models.availableModels) == "table" and #self._models.availableModels > 0 then
+    return self._models
+  end
   local avail = {}
   local seen = {}
   for _, m in ipairs(self._available_models or {}) do
@@ -417,255 +1058,9 @@ function AgyDriver:_emit(event)
   end
 end
 
----@return boolean, string?
-function AgyDriver:_spawn()
-  local cmd = build_cmd(self._pcfg, self._state)
-  util.log("spawn", cmd)
-
-  local transport
-  transport = transport_mod.new({
-    cmd = cmd,
-    cwd = self._opts.cwd,
-    env = self._opts.env,
-    on_line = function(line)
-      if self._transport ~= transport then
-        return
-      end
-      self:_on_line(line)
-    end,
-    on_stderr = function(line)
-      util.log("stderr", line)
-      if self._transport == transport and self._opts.on_stderr then
-        self._opts.on_stderr(line)
-      end
-    end,
-    on_exit = function(code, signal)
-      if self._transport ~= transport then
-        return
-      end
-      self._transport = nil
-      if self._restarting then
-        self._restarting = false
-        return
-      end
-      local cb = self._active_turn_cb
-      self._active_turn_cb = nil
-      local was_cancelling = self._cancelling
-      self._cancelling = false
-      if was_cancelling then
-        local ok, err = self:_spawn()
-        if ok then
-          if cb then
-            cb(nil, { stop_reason = "cancelled" })
-          end
-          return
-        end
-        if cb then
-          cb(nil, { stop_reason = "cancelled" })
-        end
-        self:_emit({
-          type = "notice",
-          level = "error",
-          text = "Failed to restart agy after cancel: " .. tostring(err),
-        })
-        if self._opts.on_exit then
-          self._opts.on_exit(code, signal, true)
-        end
-        return
-      end
-      if cb then
-        cb({ message = string.format("agy exited (code=%d, signal=%d)", code, signal) }, nil)
-      end
-      if self._opts.on_exit then
-        self._opts.on_exit(code, signal, false)
-      end
-    end,
-  })
-
-  local ok, err = transport:start()
-  if not ok then
-    return false, err
-  end
-  self._transport = transport
-  return true
-end
-
----@param content string
----@return string
-local function extract_user_request(content)
-  local inner = content:match("<USER_REQUEST>\r?\n?(.-)\r?\n?</USER_REQUEST>")
-  if inner then
-    return vim.trim(inner)
-  end
-  return vim.trim(content)
-end
-
----@param args any
----@return any
-local function decode_tool_args(args)
-  if type(args) ~= "table" then
-    return args
-  end
-  local out = {}
-  for k, v in pairs(args) do
-    if type(v) == "string" then
-      local ok, decoded = pcall(vim.json.decode, v, { luanil = { object = true, array = true } })
-      if ok and decoded ~= nil then
-        out[k] = decoded
-      else
-        out[k] = v
-      end
-    else
-      out[k] = v
-    end
-  end
-  return out
-end
-
----@param conversation_id string
----@return string?
-local function find_transcript_path(conversation_id)
-  if type(conversation_id) ~= "string" or conversation_id == "" then
-    return nil
-  end
-  if conversation_id:find("[/\\]") or conversation_id:find("..", 1, true) then
-    return nil
-  end
-  local home = vim.env.HOME or ""
-  if home == "" then
-    return nil
-  end
-  local logs_dir = home .. "/.gemini/antigravity-cli/brain/" .. conversation_id .. "/.system_generated/logs/"
-  for _, name in ipairs({ "transcript_full.jsonl", "transcript.jsonl" }) do
-    local path = logs_dir .. name
-    if vim.fn.filereadable(path) == 1 then
-      return path
-    end
-  end
-  return nil
-end
-
----@param conversation_id string
-function AgyDriver:_replay_transcript(conversation_id)
-  local path = find_transcript_path(conversation_id)
-  if not path then
-    self:_emit({
-      type = "notice",
-      level = "info",
-      text = "No local transcript found to replay for this conversation.",
-    })
-    return
-  end
-
-  local f = io.open(path, "r")
-  if not f then
-    return
-  end
-
-  local pending_tools = {}
-  for line in f:lines() do
-    if line ~= "" then
-      local ok, obj = pcall(vim.json.decode, line, { luanil = { object = true, array = true } })
-      if ok and type(obj) == "table" then
-        local step_type = obj.type
-        if step_type == "USER_INPUT" then
-          pending_tools = {}
-          if type(obj.content) == "string" and obj.content ~= "" then
-            local text = extract_user_request(obj.content)
-            if text ~= "" then
-              self:_emit({ type = "user", text = text, replayed = true })
-            end
-          end
-        elseif step_type == "PLANNER_RESPONSE" then
-          if type(obj.thinking) == "string" and obj.thinking ~= "" then
-            local thinking = obj.thinking:gsub("%s+$", "")
-            if thinking ~= "" then
-              self:_emit({ type = "thought_delta", text = thinking })
-            end
-          end
-          if type(obj.tool_calls) == "table" then
-            for i, tc in ipairs(obj.tool_calls) do
-              if type(tc) == "table" then
-                local step_id = string.format("replay_%s_%d", tostring(obj.step_index or 0), i)
-                local name = tostring(tc.name or "tool")
-                local args = decode_tool_args(tc.args)
-                pending_tools[#pending_tools + 1] = step_id
-                self:_emit({
-                  type = "tool_call",
-                  id = step_id,
-                  title = format_tool_title(name, args, self._opts.cwd),
-                  tool_kind = infer_tool_kind(name),
-                  status = map_step_status(obj.status),
-                  raw_input = args,
-                  content = extract_tool_content(name, args, self._opts.cwd),
-                  locations = extract_tool_locations(args, self._opts.cwd),
-                })
-              end
-            end
-          end
-          if type(obj.content) == "string" and obj.content ~= "" then
-            self:_emit({ type = "assistant_delta", text = obj.content })
-          end
-        elseif step_type == "GENERIC" then
-          if #pending_tools > 0 then
-            local tool_id = table.remove(pending_tools, 1)
-            local failed = (type(obj.exit_code) == "number" and obj.exit_code ~= 0)
-              or obj.status == "ERROR"
-              or obj.status == "FAILED"
-            self:_emit({
-              type = "tool_call",
-              id = tool_id,
-              status = failed and "failed" or "completed",
-              raw_output = type(obj.content) == "string" and obj.content or nil,
-            })
-          end
-        end
-      end
-    end
-  end
-  f:close()
-end
-
----@param resume_session_id? string
----@param cb fun(err?: table, info?: table)
-function AgyDriver:start(resume_session_id, cb)
-  local is_resume = type(resume_session_id) == "string" and resume_session_id ~= ""
-  if is_resume then
-    self._state.conversation_id = resume_session_id
-  end
-  local ok, err = self:_spawn()
-  if not ok then
-    cb({ message = "Failed to start agy CLI: " .. tostring(err) }, nil)
-    return
-  end
-
-  if is_resume then
-    self:_replay_transcript(resume_session_id)
-  end
-
-  cb(nil, {
-    session_id = self._state.conversation_id,
-    models = self:_build_models(),
-    config_options = build_config_options(self._state),
-  })
-
-  local is_custom = type(self._pcfg.cmd) == "table" and #self._pcfg.cmd > 0
-  if not is_custom then
-    M.list_models({ cmd = self._opts.cmd, env = self._opts.env }, self._opts.cwd, function(list_err, list_models)
-      if not list_err and type(list_models) == "table" and #list_models > 0 then
-        self._available_models = list_models
-        self:_emit({
-          type = "config",
-          models = self:_build_models(),
-        })
-      end
-    end)
-  end
-end
-
 ---@return boolean
 function AgyDriver:is_running()
-  return self._transport ~= nil and self._transport:is_running()
+  return self._client ~= nil and self._client:is_running()
 end
 
 ---@return boolean
@@ -678,464 +1073,821 @@ function AgyDriver:supports_list_sessions()
   return true
 end
 
----@param payload table
----@return boolean, string?
-function AgyDriver:_send_json(payload)
-  if not self._transport then
-    return false, "agy process is not running"
-  end
-  util.log(">>>", payload)
-  local ok, encoded = pcall(vim.json.encode, payload)
-  if not ok then
-    return false, "JSON encode failed: " .. tostring(encoded)
-  end
-  return self._transport:send(encoded)
-end
-
----@param cb? fun(err?: table, res?: table)
-function AgyDriver:_respawn_after_cancel(cb)
-  local old = self._transport
-  self._transport = nil
-  if old then
-    old:stop()
-  end
-  local ok, err = self:_spawn()
-  if cb then
-    cb(nil, { stop_reason = "cancelled" })
-  end
-  if not ok then
-    self:_emit({
-      type = "notice",
-      level = "error",
-      text = "Failed to restart agy after cancel: " .. tostring(err),
-    })
-    if self._opts.on_exit then
-      self._opts.on_exit(0, 0, true)
-    end
-  end
-end
-
----@param line string
-function AgyDriver:_on_line(line)
-  local ok, msg = pcall(vim.json.decode, line, { luanil = { object = true, array = true } })
-  if not ok or type(msg) ~= "table" then
-    util.log("parse_err", line)
+---@param cwd string
+---@param cb fun(err?: table, sessions?: table[])
+function AgyDriver:list_sessions(cwd, cb)
+  if not self:is_running() then
+    cb({ message = "agy ACP session is not running" }, nil)
     return
   end
-  util.log("<<<", msg)
-
-  local ev_type = msg.event or msg.type
-  local payload = type(ev_type) == "string" and type(msg[ev_type]) == "table" and msg[ev_type] or msg
-
-  local cid = payload.conversation_id or payload.session_id or msg.conversation_id or msg.session_id
-  if type(cid) == "string" and cid ~= "" and cid ~= self._state.conversation_id then
-    self._state.conversation_id = cid
-    self:_emit({ type = "session", session_id = cid })
-  end
-
-  if ev_type == "init" then
-    local model = payload.model or msg.model
-    if type(model) == "string" and model ~= "" then
-      self._state.model = model
-      self:_emit({
-        type = "config",
-        models = self:_build_models(),
-      })
+  self._client:request("session/list", { cwd = cwd }, function(list_err, list_res)
+    if list_err then
+      cb(list_err, nil)
+      return
     end
-    local cmds = normalize_command_list(payload.commands or payload.slash_commands or msg.commands or msg.slash_commands, false)
-    if #cmds > 0 then
-      self:_emit({ type = "commands", commands = cmds })
-    end
-    local skills = normalize_command_list(payload.skills or msg.skills, true)
-    if #skills > 0 then
-      self:_emit({ type = "skills", skills = skills, loaded = true })
-    end
+    cb(nil, normalize_sessions_list(list_res, cwd))
+  end, 15000)
+end
+
+---@param result table
+function AgyDriver:_apply_session_state(result)
+  if type(result) ~= "table" then
     return
   end
-
-  if ev_type == "step_update" then
-    local idx = payload.step_index
-    if idx == nil then
-      idx = payload.step
+  if type(result.sessionId) == "string" and result.sessionId ~= "" then
+    self._session_id = result.sessionId
+  end
+  if type(result.configOptions) == "table" then
+    self._config_options = result.configOptions
+  end
+  if type(result.models) == "table" then
+    self._models = result.models
+    if type(result.models.currentModelId) == "string" and result.models.currentModelId ~= "" then
+      self._state.model = result.models.currentModelId
     end
-    local step_id = tostring(payload.step_id or payload.tool_call_id or payload.id or ("step_" .. tostring(idx or 0)))
-    local step_is_thought = is_thought_step(payload.step_type)
-
-    local thought_delta = payload.thinking_delta or payload.thought_delta
-    if type(thought_delta) ~= "string" and step_is_thought then
-      if type(payload.text_delta) == "string" then
-        thought_delta = payload.text_delta
-      elseif type(payload.delta) == "string" then
-        thought_delta = payload.delta
-      end
+  end
+  if type(result.modes) == "table" then
+    self._modes = normalize_modes(result.modes, self._config_options)
+    if type(self._modes.currentModeId) == "string" and self._modes.currentModeId ~= "" then
+      self._state.mode = self._modes.currentModeId
     end
-    if type(thought_delta) == "string" and thought_delta ~= "" then
-      self._streamed_thought_steps[step_id] = true
-      self:_emit({ type = "thought_delta", text = thought_delta })
-    elseif not self._streamed_thought_steps[step_id] then
-      local full_thought = nil
-      if type(payload.thinking) == "string" and payload.thinking ~= "" then
-        full_thought = payload.thinking
-      elseif type(payload.thought) == "string" and payload.thought ~= "" then
-        full_thought = payload.thought
-      elseif step_is_thought then
-        if type(payload.text) == "string" and payload.text ~= "" then
-          full_thought = payload.text
-        elseif type(payload.content) == "string" and payload.content ~= "" then
-          full_thought = payload.content
-        end
-      end
-      if full_thought then
-        local trimmed = full_thought:gsub("%s+$", "")
-        if trimmed ~= "" then
-          self._streamed_thought_steps[step_id] = true
-          self:_emit({ type = "thought_delta", text = trimmed })
-        end
-      end
-    end
+  elseif #self._config_options > 0 then
+    self._modes = normalize_modes(nil, self._config_options)
+  end
+end
 
-    if not step_is_thought then
-      local text_delta = payload.text_delta
-      if type(text_delta) ~= "string" and type(payload.delta) == "string" then
-        text_delta = payload.delta
-      end
-      if type(text_delta) == "string" and text_delta ~= "" then
-        self._turn_streamed_text = true
-        self:_emit({ type = "assistant_delta", text = text_delta })
-      end
-    end
+---@param method string
+---@param params table
+function AgyDriver:_on_notification(method, params)
+  if method ~= "session/update" then
+    util.log("acp_notif_ignored", method)
+    return
+  end
+  local update = type(params.update) == "table" and params.update or params
+  local kind = update.sessionUpdate or update.type
 
-    local tool_info = type(payload.tool_info) == "table" and payload.tool_info or nil
-    local tool_name = (tool_info and tool_info.name) or payload.tool_name or payload.tool
-    local state_raw = payload.state or payload.status
-    local state_upper = type(state_raw) == "string" and state_raw:upper() or ""
-    local exit_code = (tool_info and tonumber(tool_info.exit_code)) or tonumber(payload.exit_code)
-    local err_val = nil
-    if tool_info and has_error_value(tool_info.error) then
-      err_val = tool_info.error
-    elseif has_error_value(payload.error) then
-      err_val = payload.error
+  if kind == "agent_message_chunk" then
+    local text = extract_text_content(update.content)
+    if text ~= "" then
+      self:_emit({ type = "assistant_delta", text = text })
     end
-    local is_error = state_upper == "ERROR"
-      or state_upper == "FAILED"
-      or state_upper == "CANCELLED"
-      or state_upper == "CANCELED"
-      or payload.is_error == true
-      or (tool_info and tool_info.is_error == true)
-      or (exit_code ~= nil and exit_code ~= 0)
-      or err_val ~= nil
-
-    if tool_info or tool_name or is_error then
-      local raw_input = (tool_info and tool_info.parameters) or payload.input or payload.args
-      local raw_output = err_val
-      if raw_output == nil then
-        raw_output = (tool_info and tool_info.output) or payload.output or payload.result
-      end
-      local title = nil
-      if tool_name then
-        title = format_tool_title(tool_name, raw_input, self._opts.cwd)
-      elseif not self._seen_tool_steps[step_id] then
-        title = payload.step_type or payload.message or ("Step " .. tostring(idx or ""))
-      end
-      local tool_kind = nil
-      if tool_name then
-        tool_kind = infer_tool_kind(tool_name)
-      elseif not self._seen_tool_steps[step_id] then
-        tool_kind = tool_info and "execute" or "other"
-      end
-      self._seen_tool_steps[step_id] = true
+  elseif kind == "agent_thought_chunk" then
+    local text = extract_text_content(update.content)
+    if text ~= "" then
+      self:_emit({ type = "thought_delta", text = text })
+    end
+  elseif kind == "user_message_chunk" then
+    local text = extract_text_content(update.content)
+    if text ~= "" then
+      self:_emit({ type = "user", text = text, replayed = self._loading_session })
+    end
+  elseif kind == "tool_call" or kind == "tool_call_update" then
+    local id = update.toolCallId or update.id
+    if id ~= nil then
+      local meta = type(update._meta) == "table" and update._meta or {}
+      local parent_id = update.parentToolCallId or update.parentId or meta.parentToolCallId
       self:_emit({
         type = "tool_call",
-        id = step_id,
-        title = title and tostring(title) or nil,
-        tool_kind = tool_kind,
-        status = map_step_status(is_error and "ERROR" or state_raw),
-        raw_input = raw_input,
-        raw_output = raw_output,
-        content = tool_name and extract_tool_content(tool_name, raw_input, self._opts.cwd) or nil,
-        locations = extract_tool_locations(raw_input, self._opts.cwd),
+        id = tostring(id),
+        title = update.title and tostring(update.title) or nil,
+        tool_kind = type(update.kind) == "string" and update.kind or nil,
+        status = update.status and normalize_status(update.status) or nil,
+        raw_input = update.rawInput,
+        raw_output = update.rawOutput,
+        content = normalize_tool_content(update.content, self._opts.cwd),
+        locations = normalize_locations(update.locations, self._opts.cwd),
+        parent_id = type(parent_id) == "string" and parent_id ~= "" and parent_id or nil,
       })
     end
+  elseif kind == "plan" and type(update.entries) == "table" then
+    local entries = {}
+    for _, entry in ipairs(update.entries) do
+      if type(entry) == "table" and (entry.content or entry.title) then
+        entries[#entries + 1] = {
+          content = tostring(entry.content or entry.title),
+          status = normalize_status(entry.status),
+        }
+      end
+    end
+    self:_emit({ type = "plan", entries = entries })
+  elseif kind == "available_commands_update" then
+    local cmds = normalize_commands(update.availableCommands or update.commands)
+    self:_emit({ type = "commands", commands = cmds })
+  elseif kind == "config_option_update" then
+    if type(update.configOptions) == "table" then
+      self._config_options = update.configOptions
+      self._modes = normalize_modes(self._modes, self._config_options)
+      self:_emit({
+        type = "config",
+        modes = self._modes,
+        config_options = self._config_options,
+      })
+    end
+  elseif kind == "current_mode_update" then
+    local mode_id = update.currentModeId or update.modeId
+    if type(mode_id) == "string" and mode_id ~= "" then
+      self._state.mode = mode_id
+      self._modes = normalize_modes(self._modes, self._config_options)
+      self._modes.currentModeId = mode_id
+      local opt = find_config_option(self._config_options, "mode")
+      if opt then
+        opt.currentValue = mode_id
+      end
+      self:_emit({
+        type = "config",
+        modes = self._modes,
+        config_options = self._config_options,
+      })
+    end
+  elseif kind == "usage_update" then
+    local ev = normalize_usage(update.usage or update, update)
+    if ev then
+      self:_emit(ev)
+    end
+  elseif kind == "session_info_update" then
+    if type(update.title) == "string" and update.title ~= "" then
+      self:_emit({ type = "session", session_id = self._session_id, title = update.title })
+    end
+  end
+end
+
+---@param method string
+---@param params table
+---@param respond fun(result: any, err?: table)
+function AgyDriver:_on_request(method, params, respond)
+  if method == "session/request_permission" then
+    local tc = type(params.toolCall) == "table" and params.toolCall or {}
+    local options = type(params.options) == "table" and params.options or {}
+    local raw_questions = params.questions
+    if type(raw_questions) ~= "table" and type(tc.rawInput) == "table" then
+      raw_questions = tc.rawInput.questions
+    end
+    local is_question = type(raw_questions) == "table" and #raw_questions > 0
+      and (tc.kind == "question" or tc.name == "ask_question" or tc.title == "ask_question" or params.questions ~= nil)
+
+    if is_question then
+      self:_emit({
+        type = "question",
+        title = tc.title or "User input requested",
+        questions = normalize_questions(raw_questions),
+        options = options,
+        respond = function(choice)
+          if not choice then
+            respond({ outcome = { outcome = "cancelled" } })
+            return
+          end
+          if type(choice.optionId) == "string" and choice.optionId ~= "answer" then
+            respond({
+              outcome = {
+                outcome = "selected",
+                optionId = choice.optionId,
+              },
+            })
+            return
+          end
+          respond({
+            outcome = {
+              outcome = "selected",
+              optionId = options[1] and options[1].optionId or "answer",
+              answers = choice.answers,
+            },
+          })
+        end,
+      })
+      return
+    end
+
+    local out_options = {}
+    local allow_once_idx = nil
+    local allow_once_opt = nil
+    local has_allow_always = false
+    for idx, opt in ipairs(options) do
+      out_options[idx] = opt
+      if type(opt) == "table" then
+        if opt.kind == "allow_always" then
+          has_allow_always = true
+        elseif not allow_once_opt and (opt.kind == "allow_once" or opt.optionId == "allow" or opt.optionId == "allow_once") then
+          allow_once_idx = idx
+          allow_once_opt = opt
+        end
+      end
+    end
+
+    local rule, session_key = derive_agy_permission_rule(tc, self._opts.cwd)
+    if allow_once_opt and session_key and self._always_allowed_rules[session_key] then
+      respond({
+        outcome = {
+          outcome = "selected",
+          optionId = allow_once_opt.optionId,
+        },
+      })
+      return
+    end
+
+    if not has_allow_always and allow_once_opt then
+      local synthetic = {
+        optionId = "allow_always",
+        name = rule and ("Always allow: " .. rule) or "Always allow (session)",
+        kind = "allow_always",
+        _agy_allow_once_id = allow_once_opt.optionId,
+        _agy_rule = rule,
+        _agy_session_key = session_key,
+      }
+      table.insert(out_options, (allow_once_idx or 1) + 1, synthetic)
+    end
+
+    self:_emit({
+      type = "permission",
+      tool_call = tc,
+      options = out_options,
+      respond = function(option)
+        if not option then
+          respond({ outcome = { outcome = "cancelled" } })
+          return
+        end
+        if option._agy_allow_once_id then
+          if option._agy_session_key then
+            self._always_allowed_rules[option._agy_session_key] = true
+          end
+          if option._agy_rule then
+            local settings_path = resolve_agy_settings_path(self._pcfg, self._opts.cmd)
+            local ok_save, save_err = persist_agy_allow_rule(settings_path, option._agy_rule)
+            if ok_save then
+              util.log("agy_permission_saved", { path = settings_path, rule = option._agy_rule })
+            else
+              self:_emit({
+                type = "notice",
+                level = "warn",
+                text = "Allowed for this session, but failed to sync rule to agy settings: " .. tostring(save_err),
+              })
+            end
+          end
+          respond({
+            outcome = {
+              outcome = "selected",
+              optionId = option._agy_allow_once_id,
+            },
+          })
+          return
+        end
+        respond({
+          outcome = {
+            outcome = "selected",
+            optionId = option.optionId,
+          },
+        })
+      end,
+    })
     return
   end
 
-  if ev_type == "result" then
-    local usage = payload.usage or msg.usage
-    if type(usage) == "table" then
-      local total = usage.total_tokens
-      if type(total) ~= "number" then
-        total = (usage.input_tokens or usage.prompt_tokens or 0) + (usage.output_tokens or usage.completion_tokens or 0)
-      end
-      self:_emit({ type = "usage", used = total })
-    end
-
-    local cb = self._active_turn_cb
-    self._active_turn_cb = nil
-    local was_cancelling = self._cancelling
-    self._cancelling = false
-
-    local raw_status = payload.status or msg.status
-    local status = type(raw_status) == "string" and raw_status:upper() or ""
-    local err_val = payload.error or msg.error
-    local is_err = payload.is_error == true or msg.is_error == true
-    if was_cancelling then
-      self:_respawn_after_cancel(cb)
+  if method == "elicitation/create" or method == "session/elicitation" then
+    local mode = type(params.mode) == "string" and params.mode or "form"
+    if mode ~= "form" then
+      respond(nil, { code = -32602, message = "Unsupported elicitation mode: " .. tostring(mode) })
       return
     end
-    if status == "ERROR" or status == "FAILED" or is_err or err_val ~= nil then
-      local err_msg = type(err_val) == "table" and (err_val.message or util.pretty_json(err_val))
-        or (err_val or payload.message or payload.response or msg.message or ("agy result status: " .. tostring(raw_status)))
-      if cb then
-        cb({ message = tostring(err_msg) }, nil)
-      else
-        self:_emit({ type = "notice", level = "error", text = tostring(err_msg) })
-      end
-      return
-    end
-
-    local resp = payload.response
-    if resp == nil then
-      resp = msg.response
-    end
-    if not self._turn_streamed_text and type(resp) == "string" and resp ~= "" then
-      self:_emit({ type = "assistant_delta", text = resp })
-    end
-    if cb then
-      cb(nil, { stop_reason = (status == "CANCELLED" or status == "CANCELED") and "cancelled" or "end_turn" })
-    end
+    local schema = type(params.requestedSchema) == "table" and params.requestedSchema
+      or (type(params.requested_schema) == "table" and params.requested_schema or nil)
+    local questions = schema and normalize_elicitation_schema(schema, params.message) or normalize_questions(params.questions or {})
+    local title = (type(params.message) == "string" and params.message ~= "") and params.message
+      or (type(params.title) == "string" and params.title ~= "") and params.title
+      or "User input requested"
+    self:_emit({
+      type = "question",
+      title = title,
+      questions = questions,
+      is_elicitation = true,
+      respond = function(choice)
+        if not choice then
+          respond({ action = "cancel" })
+          return
+        end
+        if choice.action == "decline" or choice.optionId == "decline" or choice.optionId == "reject" then
+          respond({ action = "decline" })
+          return
+        end
+        local content = type(choice.answers) == "table" and choice.answers or vim.empty_dict()
+        if next(content) == nil then
+          content = vim.empty_dict()
+        end
+        respond({
+          action = "accept",
+          content = content,
+        })
+      end,
+    })
     return
   end
 
-  if ev_type == "error" then
-    local err_val = payload.error or msg.error or payload
-    local err_msg = type(err_val) == "table" and (err_val.message or util.pretty_json(err_val))
-      or tostring(err_val or msg.message or "Unknown agy error")
-    local cb = self._active_turn_cb
-    if self._cancelling then
-      self._active_turn_cb = nil
-      self._cancelling = false
-      self:_respawn_after_cancel(cb)
+  if method == "session/request_user_input" or method == "user/ask_question" or method == "ask_question" then
+    local questions = normalize_questions(params.questions or {})
+    self:_emit({
+      type = "question",
+      title = params.title or "User input requested",
+      questions = questions,
+      respond = function(choice)
+        if not choice then
+          respond({ cancelled = true, answers = vim.empty_dict() })
+          return
+        end
+        respond({ answers = choice.answers or vim.empty_dict() })
+      end,
+    })
+    return
+  end
+
+  respond(nil, { code = -32601, message = "Unsupported client method: " .. tostring(method) })
+end
+
+---@param desired table
+---@param done fun()
+function AgyDriver:_apply_initial_overrides(desired, done)
+  local steps = {}
+  if type(desired.mode) == "string" and desired.mode ~= "" then
+    local cur_mode = self._modes and self._modes.currentModeId
+    if desired.mode ~= cur_mode then
+      steps[#steps + 1] = function(next_step)
+        self:set_mode(desired.mode, function()
+          next_step()
+        end)
+      end
+    end
+  end
+  if type(desired.model) == "string" and desired.model ~= "" then
+    local cur_model = self._models and self._models.currentModelId
+    if desired.model ~= cur_model then
+      steps[#steps + 1] = function(next_step)
+        self:set_model(desired.model, function()
+          next_step()
+        end)
+      end
+    end
+  end
+  if type(desired.effort) == "string" and desired.effort ~= "" then
+    local opt = find_config_option(self._config_options, "thought_level")
+    if opt and desired.effort ~= opt.currentValue then
+      steps[#steps + 1] = function(next_step)
+        self:set_config_option("thought_level", desired.effort, function()
+          next_step()
+        end)
+      end
+    end
+  end
+
+  local function run(idx)
+    if idx > #steps then
+      done()
       return
     end
-    if cb then
-      self._active_turn_cb = nil
-      self._cancelling = false
-      cb({ message = err_msg }, nil)
+    steps[idx](function()
+      run(idx + 1)
+    end)
+  end
+  run(1)
+end
+
+---@return table
+function AgyDriver:_client_handlers()
+  return {
+    request_timeout_ms = self._opts.request_timeout_ms,
+    on_notification = function(method, params)
+      self:_on_notification(method, params)
+    end,
+    on_request = function(method, params, respond)
+      self:_on_request(method, params, respond)
+    end,
+    on_stderr = function(line)
+      if self._opts.on_stderr then
+        self._opts.on_stderr(line)
+      end
+    end,
+    on_exit = function(code, signal)
+      local was_stopping = self._stopping
+      self._client = nil
+      self._stopping = false
+      if not was_stopping and self._opts.on_exit then
+        self._opts.on_exit(code, signal, false)
+      end
+    end,
+  }
+end
+
+---@param resume_session_id? string
+---@param cb fun(err?: table, info?: table)
+function AgyDriver:_open_session(resume_session_id, cb)
+  local client = self._client
+  if not client or not client:is_running() then
+    cb({ message = "agy ACP session is not running" }, nil)
+    return
+  end
+
+  local desired = {
+    mode = self._state.mode,
+    model = self._state.model,
+    effort = self._state.effort,
+  }
+
+  local is_resume = type(resume_session_id) == "string" and resume_session_id ~= ""
+  if not is_resume and (type(desired.mode) ~= "string" or desired.mode == "") then
+    desired.mode = DEFAULT_MODE
+  end
+  local method = "session/new"
+  local params = {
+    cwd = self._opts.cwd,
+    mcpServers = {},
+  }
+  if is_resume then
+    self._session_id = resume_session_id
+    local sc = self._capabilities.sessionCapabilities or self._capabilities.session_capabilities or {}
+    if self._capabilities.loadSession or self._capabilities.load_session or sc.load then
+      method = "session/load"
+      params = {
+        sessionId = resume_session_id,
+        cwd = self._opts.cwd,
+        mcpServers = {},
+      }
+      self._loading_session = true
     else
-      self:_emit({ type = "notice", level = "error", text = err_msg })
+      method = "session/resume"
+      params = {
+        sessionId = resume_session_id,
+        cwd = self._opts.cwd,
+        mcpServers = {},
+      }
     end
   end
+
+  client:request(method, params, function(sess_err, sess_res)
+    self._loading_session = false
+    if sess_err then
+      cb(sess_err, nil)
+      return
+    end
+    self:_apply_session_state(sess_res or {})
+    self:_apply_initial_overrides(desired, function()
+      cb(nil, {
+        session_id = self._session_id,
+        modes = self._modes,
+        models = self:_build_models(),
+        config_options = self._config_options,
+      })
+    end)
+  end)
+end
+
+---@param resume_session_id? string
+---@param cb fun(err?: table, info?: table)
+function AgyDriver:start(resume_session_id, cb)
+  if self._warm_client then
+    local warm = self._warm_client
+    self._warm_client = nil
+    local adopted = warm:adopt()
+    if adopted and adopted.client and adopted.client:is_running() then
+      util.log("acp_reuse_warm_client", { cwd = self._opts.cwd, resume = resume_session_id })
+      self._client = adopted.client
+      self._capabilities = type(adopted.capabilities) == "table" and adopted.capabilities or {}
+      self._stopping = false
+      self._client:set_handlers(self:_client_handlers())
+      self:_open_session(resume_session_id, cb)
+      return
+    end
+  end
+
+  local cmd = build_cmd(self._pcfg, self._opts.cmd)
+  util.log("spawn", cmd)
+
+  local handlers = self:_client_handlers()
+  local client = jsonrpc_mod.new({
+    cmd = cmd,
+    cwd = self._opts.cwd,
+    env = self._opts.env,
+    jsonrpc_version = "2.0",
+    request_timeout_ms = handlers.request_timeout_ms,
+    on_notification = handlers.on_notification,
+    on_request = handlers.on_request,
+    on_stderr = handlers.on_stderr,
+    on_exit = handlers.on_exit,
+  })
+  self._client = client
+  self._stopping = false
+
+  local ok, err = client:start()
+  if not ok then
+    self._client = nil
+    cb({ message = "Failed to start agy ACP: " .. tostring(err) }, nil)
+    return
+  end
+
+  client:request("initialize", build_initialize_params(), function(init_err, init_res)
+    if init_err then
+      cb(init_err, nil)
+      return
+    end
+    if type(init_res) == "table" and type(init_res.agentCapabilities) == "table" then
+      self._capabilities = init_res.agentCapabilities
+    end
+    self:_open_session(resume_session_id, cb)
+  end)
 end
 
 ---@param text string
 ---@param cb fun(err?: table, res?: table)
 function AgyDriver:send_prompt(text, cb)
-  if not self:is_running() then
-    cb({ message = "agy CLI is not running" }, nil)
+  if not self:is_running() or not self._session_id then
+    cb({ message = "agy ACP session is not running" }, nil)
     return
   end
-  self._active_turn_cb = cb
-  self._turn_streamed_text = false
-  self._streamed_thought_steps = {}
-  self._seen_tool_steps = {}
-  self._cancelling = false
-
-  local payload = {
-    event = "user",
-    message = {
-      content = text,
+  self._client:request("session/prompt", {
+    sessionId = self._session_id,
+    prompt = {
+      { type = "text", text = text },
     },
-  }
-  local ok, err = self:_send_json(payload)
-  if not ok then
-    self._active_turn_cb = nil
-    cb({ message = err or "Failed to send prompt to agy" }, nil)
-  end
+  }, function(err, res)
+    if err then
+      cb(err, nil)
+      return
+    end
+    if type(res) == "table" then
+      local usage_ev = normalize_usage(res.usage, res)
+      if usage_ev then
+        self:_emit(usage_ev)
+      end
+      cb(nil, { stop_reason = res.stopReason or res.stop_reason or "end_turn" })
+      return
+    end
+    cb(nil, { stop_reason = "end_turn" })
+  end, 0)
 end
 
 function AgyDriver:cancel()
-  if not self._active_turn_cb or not self._transport then
+  if not self._client or not self._session_id then
     return
   end
-  self._cancelling = true
-  self._transport:signal(2)
+  self._client:notify("session/cancel", {
+    sessionId = self._session_id,
+  })
 end
 
 function AgyDriver:stop()
-  local cb = self._active_turn_cb
-  self._active_turn_cb = nil
-  self._restarting = false
-  self._cancelling = false
-  if self._transport then
-    local t = self._transport
-    self._transport = nil
-    t:stop()
+  if self._warm_client then
+    local warm = self._warm_client
+    self._warm_client = nil
+    warm:discard()
   end
-  if cb then
-    cb(nil, { stop_reason = "cancelled" })
-  end
-end
-
----@param cb? fun(err?: table)
-function AgyDriver:_restart_with_state(cb)
-  if self._active_turn_cb then
-    if cb then
-      cb({ message = "cannot change CLI flags while a turn is running" })
-    end
+  if not self._client then
     return
   end
-  if type(self._pcfg.cmd) == "table" and #self._pcfg.cmd > 0 then
-    self:_emit({ type = "config", config_options = build_config_options(self._state) })
-    if cb then
-      cb(nil)
-    end
-    return
-  end
-  self._restarting = true
-  if self._transport then
-    self._transport:stop()
-    self._transport = nil
-  end
-  local ok, err = self:_spawn()
-  if not ok then
-    self._restarting = false
-    if cb then
-      cb({ message = "Failed to restart agy: " .. tostring(err) })
-    end
-    return
-  end
-  self._restarting = false
-  self:_emit({
-    type = "config",
-    config_options = build_config_options(self._state),
-    models = self:_build_models(),
-  })
-  if cb then
-    cb(nil)
-  end
+  self._stopping = true
+  local c = self._client
+  self._client = nil
+  c:stop()
 end
 
 ---@param mode_id string
 ---@param cb? fun(err?: table)
 function AgyDriver:set_mode(mode_id, cb)
-  self._state.mode = mode_id
-  self:_restart_with_state(cb)
+  if not self:is_running() or not self._session_id then
+    if cb then
+      cb({ message = "agy ACP session is not running" })
+    end
+    return
+  end
+  self._client:request("session/set_mode", {
+    sessionId = self._session_id,
+    modeId = mode_id,
+  }, function(err, res)
+    if err then
+      self._client:request("session/set_config_option", {
+        sessionId = self._session_id,
+        configId = "mode",
+        value = mode_id,
+      }, function(err2, res2)
+        if err2 then
+          if cb then
+            cb(err2)
+          end
+          return
+        end
+        self:_apply_session_state(res2 or {})
+        self._state.mode = mode_id
+        self:_emit({
+          type = "config",
+          modes = self._modes,
+          config_options = self._config_options,
+        })
+        if cb then
+          cb(nil)
+        end
+      end)
+      return
+    end
+    self:_apply_session_state(res or {})
+    self._state.mode = mode_id
+    if not self._modes then
+      self._modes = normalize_modes(nil, self._config_options)
+    end
+    self._modes.currentModeId = mode_id
+    local opt = find_config_option(self._config_options, "mode")
+    if opt then
+      opt.currentValue = mode_id
+    end
+    self:_emit({
+      type = "config",
+      modes = self._modes,
+      config_options = self._config_options,
+    })
+    if cb then
+      cb(nil)
+    end
+  end)
 end
 
 ---@param model_id string
 ---@param cb? fun(err?: table)
 function AgyDriver:set_model(model_id, cb)
-  self._state.model = model_id
-  self:_restart_with_state(cb)
+  if not self:is_running() or not self._session_id then
+    if cb then
+      cb({ message = "agy ACP session is not running" })
+    end
+    return
+  end
+  self._client:request("session/set_model", {
+    sessionId = self._session_id,
+    modelId = model_id,
+  }, function(err, res)
+    if err then
+      self._client:request("session/set_config_option", {
+        sessionId = self._session_id,
+        configId = "model",
+        value = model_id,
+      }, function(err2, res2)
+        if err2 then
+          if cb then
+            cb(err2)
+          end
+          return
+        end
+        self:_apply_session_state(res2 or {})
+        self._state.model = model_id
+        self:_emit({
+          type = "config",
+          models = self:_build_models(),
+          config_options = self._config_options,
+        })
+        if cb then
+          cb(nil)
+        end
+      end)
+      return
+    end
+    self:_apply_session_state(res or {})
+    self._state.model = model_id
+    if self._models then
+      self._models.currentModelId = model_id
+    end
+    self:_emit({
+      type = "config",
+      models = self:_build_models(),
+      config_options = self._config_options,
+    })
+    if cb then
+      cb(nil)
+    end
+  end)
 end
 
 ---@param config_id string
 ---@param value any
 ---@param cb? fun(err?: table)
 function AgyDriver:set_config_option(config_id, value, cb)
-  if config_id == "mode" then
-    self:set_mode(tostring(value), cb)
-  elseif config_id == "model" then
-    self:set_model(tostring(value), cb)
-  elseif config_id == "thought_level" or config_id == "effort" then
-    self._state.effort = tostring(value)
-    self:_restart_with_state(cb)
-  else
+  if not self:is_running() or not self._session_id then
     if cb then
-      cb({ message = "unsupported config option for agy: " .. tostring(config_id) })
+      cb({ message = "agy ACP session is not running" })
     end
+    return
   end
-end
-
----@param stdout string
----@param cwd string
----@return table[]
-local function parse_conversations_list(stdout, cwd)
-  local sessions = {}
-  local col_mod = nil
-  local col_title = nil
-  local in_table = false
-
-  for raw_line in (stdout or ""):gmatch("[^\r\n]+") do
-    local line = raw_line:gsub("\27%[[%d;]*m", "")
-    if line:match("^ID%s+SIZE%s+MODIFIED%s+STATUS%s+TITLE") then
-      in_table = true
-      col_mod = line:find("MODIFIED", 1, true)
-      col_title = line:find("TITLE", 1, true)
-    elseif in_table then
-      local id = line:match("^(%S+)%s")
-      if id and id ~= "Showing" then
-        local updated_at = nil
-        local title = nil
-        if col_mod and #line >= col_mod then
-          updated_at = line:sub(col_mod):match("^(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d)")
-        end
-        if not updated_at then
-          updated_at = line:match("(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d)")
-        end
-        if updated_at then
-          if col_title and #line >= col_title then
-            title = vim.trim(line:sub(col_title))
-          end
-          if not title or title == "" then
-            local after = line:match("%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d%s+%S+%s+(.+)$")
-            if after then
-              title = vim.trim(after)
-            end
-          end
-          if not title or title == "" then
-            title = id
-          end
-          sessions[#sessions + 1] = {
-            session_id = id,
-            title = title,
-            cwd = cwd,
-            updated_at = updated_at,
-          }
-        end
+  local target_id = config_id == "effort" and "thought_level" or config_id
+  self._client:request("session/set_config_option", {
+    sessionId = self._session_id,
+    configId = target_id,
+    value = value,
+  }, function(err, res)
+    if err then
+      if cb then
+        cb(err)
       end
+      return
     end
-  end
-
-  table.sort(sessions, function(a, b)
-    local ta = a.updated_at or ""
-    local tb = b.updated_at or ""
-    if ta ~= tb then
-      return ta > tb
+    self:_apply_session_state(res or {})
+    if target_id == "mode" then
+      self._state.mode = tostring(value)
+    elseif target_id == "model" then
+      self._state.model = tostring(value)
+    elseif target_id == "thought_level" then
+      self._state.effort = tostring(value)
     end
-    return a.session_id < b.session_id
+    self:_emit({
+      type = "config",
+      modes = self._modes,
+      models = self:_build_models(),
+      config_options = self._config_options,
+    })
+    if cb then
+      cb(nil)
+    end
   end)
-  return sessions
 end
 
 ---@param resolved table
 ---@param cwd string
----@param cb fun(err?: table, sessions?: table[])
-function M.list_sessions(resolved, cwd, cb)
-  local bin = (type(resolved) == "table" and type(resolved.cmd) == "table" and resolved.cmd[1]) or "agy"
-  local cmd = { bin, "conversations", "list", "--sort", "age", "--limit", "0" }
-  local ok, err = pcall(vim.system, cmd, {
+---@param cb fun(err?: table, sessions?: table[], meta?: table)
+---@param opts? { keep_client?: boolean, warm_ttl_ms?: integer, timeout_ms?: integer }
+---@return fun() cancel
+function M.list_sessions(resolved, cwd, cb, opts)
+  opts = type(opts) == "table" and opts or {}
+  local keep_client = opts.keep_client == true
+  local warm_ttl_ms = tonumber(opts.warm_ttl_ms) or 60000
+  local timeout_ms = tonumber(opts.timeout_ms) or 30000
+  local cmd = build_cmd(type(resolved) == "table" and resolved.provider_cfg or {}, type(resolved) == "table" and resolved.cmd or nil)
+  local finished = false
+  local cancelled = false
+  local capabilities = {}
+  local client
+
+  local function finish(err, items, meta)
+    if finished then
+      return
+    end
+    finished = true
+    if not (meta and meta.warm_client) and client then
+      client:stop()
+    end
+    if not cancelled then
+      cb(err, items, meta)
+    end
+  end
+
+  local function cancel()
+    if finished then
+      return
+    end
+    cancelled = true
+    finished = true
+    if client then
+      client:set_handlers({
+        on_notification = false,
+        on_request = false,
+        on_stderr = false,
+        on_exit = false,
+      })
+      client:stop()
+    end
+  end
+
+  client = jsonrpc_mod.new({
+    cmd = cmd,
     cwd = cwd,
     env = type(resolved) == "table" and resolved.env or nil,
-    text = true,
-    timeout = 15000,
-  }, function(res)
-    vim.schedule(function()
-      if res.code ~= 0 then
-        local detail = vim.trim((res.stderr and res.stderr ~= "" and res.stderr) or (res.stdout or ""))
-        local msg = string.format("agy conversations list failed (code=%d)", res.code or -1)
-        if detail ~= "" then
-          msg = msg .. ": " .. detail
-        end
-        cb({ message = msg }, nil)
+    jsonrpc_version = "2.0",
+    request_timeout_ms = timeout_ms,
+    on_exit = function(code, signal)
+      if not finished then
+        finish({ message = string.format("agy ACP exited before listing sessions (code=%d, signal=%d)", code, signal) }, nil)
+      end
+    end,
+  })
+
+  local ok, err = client:start()
+  if not ok then
+    finish({ message = "Failed to start agy ACP: " .. tostring(err) }, nil)
+    return cancel
+  end
+
+  client:request("initialize", build_initialize_params(), function(init_err, init_res)
+    if init_err then
+      finish(init_err, nil)
+      return
+    end
+    if type(init_res) == "table" and type(init_res.agentCapabilities) == "table" then
+      capabilities = init_res.agentCapabilities
+    end
+    client:request("session/list", { cwd = cwd }, function(list_err, list_res)
+      if list_err then
+        finish(list_err, nil)
         return
       end
-      cb(nil, parse_conversations_list(res.stdout or "", cwd))
+      local sessions = normalize_sessions_list(list_res, cwd)
+      if keep_client and not cancelled and client and client:is_running() then
+        local warm = create_warm_client(client, capabilities, cwd, warm_ttl_ms)
+        finish(nil, sessions, { warm_client = warm })
+      else
+        finish(nil, sessions)
+      end
     end)
   end)
-  if not ok then
-    cb({ message = "Failed to run agy conversations list: " .. tostring(err) }, nil)
-  end
+
+  return cancel
 end
 
 return M

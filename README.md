@@ -1,11 +1,19 @@
 # buffer-chat
 
-Minimal, buffer-native **direct CLI** chat client for Neovim `0.13+`. No ACP layer, no external npm adapters.
+Minimal, buffer-native **direct CLI** chat client for Neovim `0.13+`. No external npm adapters required.
 
 - Lives directly in a standard Neovim buffer (`filetype=markdown`) — keep your own splits, tabs, LazyVim layout, `gf`, copy/paste, and file preview workflow.
 - **File I/O and terminal stay on the agent CLI side** — Neovim focuses purely on chat presentation and permission prompts.
 - **One buffer = one isolated CLI subprocess**.
 - Directly speaks the native stdio protocol of **`agy`**, **`claude`**, and **`codex`**.
+
+## CLI integration tests
+
+| Provider | Status with the real CLI |
+| --- | --- |
+| `agy` | Passed |
+| Claude Code (`claude`) | Pending |
+| Codex (`codex`) | Pending |
 
 ## Setup (lazy.nvim / LazyVim)
 
@@ -24,7 +32,7 @@ Minimal, buffer-native **direct CLI** chat client for Neovim `0.13+`. No ACP lay
 
 | Provider | CLI command | Notes |
 | --- | --- | --- |
-| `agy` | `agy --input-format stream-json --output-format stream-json` | Persistent NDJSON stream; supports `sandbox`, `dangerously_skip_permissions`, `agent`, `mode`, `model`, `effort`, `add_dirs`, `args`, `env`, `cwd`. Changing `mode`/`model`/`effort` restarts with `--conversation <id>`. |
+| `agy` | `agy acp --stdio` | Uses the built-in Agent Client Protocol (ACP) server for streaming, interactive permissions, session resume, and configuration changes. |
 | `claude` | `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio` | Persistent NDJSON + control protocol (`can_use_tool`, `interrupt`, `set_permission_mode`, `set_model`, `set_effort`); session listing reads `~/.claude/projects/`. |
 | `codex` | `codex app-server --stdio` | Built-in Codex CLI JSON-RPC v2 stdio server (no `codex-acp`); supports streaming deltas, diffs, plans, approval prompts, `turn/interrupt`, `model/list`, `thread/list`, and `thread/resume`. |
 
@@ -33,7 +41,7 @@ Authentication:
 - `claude`: sign in via `claude` or export `ANTHROPIC_API_KEY`
 - `codex`: `codex login` or export `CODEX_API_KEY` / `OPENAI_API_KEY`
 
-> Note on `agy`: `agy`'s `stream-json` mode does not currently expose interactive permission prompts over stdio. Use `mode` (`auto`, `accept-edits`, `plan`) / `sandbox` / `dangerously_skip_permissions` to control permissions and cancel via `SIGINT`. `:BufferChatResume agy` lists saved conversations via `agy conversations list --sort age --limit 0` (sorted newest first; the subcommand does not filter by `cwd`), or you can pass a conversation ID directly with `:BufferChatResume agy <conversation_id>`. History replay reads `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/transcript_full.jsonl` (falling back to `transcript.jsonl`) when present.
+> Use `:BufferChatResume agy` to pick a saved session or `:BufferChatResume agy <session_id>` to load one directly.
 
 Override, customize, or add alias providers via `opts.providers`:
 
@@ -61,10 +69,8 @@ opts = {
 - `:BufferChat [provider]` — Open a new chat buffer in the current window
 - `:BufferChatResume [provider] [session_id]` — Resume a saved session (interactive picker for `agy`, `claude`, and `codex`, or pass `session_id` directly for any provider)
 - `:BufferChatSend` — Send the prompt in the current chat buffer
-- `:BufferChatCancel` — Cancel the active turn
 - `:BufferChatStop` — Stop the CLI subprocess
 - `:BufferChatConfig` — Switch CLI config options (mode, model, effort, etc.)
-- `:BufferChatApprove` — Pick response for a pending permission request
 - `:[range]BufferChatRef` — Insert `@path` or `@path:L1-L2` into the active chat prompt
 - `:BufferChatLog` — Open the CLI debug trace log (when `log_file` is configured)
 - `:checkhealth buffer-chat`
@@ -75,7 +81,7 @@ opts = {
 
 | Trigger | Providers | Source |
 | --- | --- | --- |
-| `/` | `claude`, `agy`, `codex` | Dynamic CLI commands & skills (`claude` `initialize` `commands` + `system.init` `slash_commands`/`skills`; `agy` `init` + `.agents/skills`, `~/.gemini/config/skills`, `~/.agents/skills`, builtin skills; `claude` `.claude/commands` & `.claude/skills` fallback; `codex` `~/.codex/prompts` if present) |
+| `/` | `claude`, `agy`, `codex` | Dynamic CLI commands & skills (`claude` `initialize` `commands` + `system.init` `slash_commands`/`skills`; `agy` `available_commands_update` + `.agents/skills`, `~/.gemini/config/skills`, `~/.agents/skills`, builtin skills; `claude` `.claude/commands` & `.claude/skills` fallback; `codex` `~/.codex/prompts` if present) |
 | `$` | `codex` | Native Codex skills from `skills/list` (auto-refreshed on `skills/changed`, with disk fallback). Referencing `$skill` on submit also attaches structured `{ type = "skill", name, path }` entries to `turn/start`. |
 | `@` | all | Workspace files & directories relative to session `cwd` (via `fd` / `rg` / `git` / Lua fallback), with currently open buffers prioritized |
 
@@ -132,6 +138,8 @@ completion = {
 | `n` | `<localleader>s` | Stop session subprocess |
 
 ## Testing
+
+The automated suite uses mock CLI servers. The table above tracks testing with the real CLIs separately.
 
 ```bash
 nvim --headless -u NONE -l tests/run_tests.lua

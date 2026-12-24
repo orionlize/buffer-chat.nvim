@@ -5,8 +5,10 @@ Usage: mock_cli_servers.py <agy|claude|codex>
 """
 
 import json
+import os
 import signal
 import sys
+import time
 
 
 def send(obj):
@@ -22,107 +24,333 @@ def read_msg():
 
 
 def run_agy():
-    cancel_mode = {"kind": "cancelled"}
+    spawn_log = os.environ.get("MOCK_AGY_SPAWN_LOG")
+    if spawn_log:
+        with open(spawn_log, "a", encoding="utf-8") as f:
+            f.write(f"spawn:{os.getpid()}\n")
+    session_id = "agy-conv-1"
+    current_mode = "default"
+    current_model = "gemini-4-neon-high"
+    current_effort = "high"
+    pending_cancel = {"id": None}
+    client_caps = {}
 
-    def on_sigint(_sig, _frame):
-        if cancel_mode["kind"] == "interrupted":
-            send({"event": "result", "result": {"status": "ERROR", "error": "interrupted", "conversation_id": "agy-conv-1"}})
-            sys.stderr.write("error: interrupted\n")
-            sys.stderr.flush()
-            sys.exit(1)
-        send({"event": "result", "result": {"status": "CANCELLED", "conversation_id": "agy-conv-1"}})
-        sys.exit(0)
+    def config_options():
+        return [
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": current_model,
+                "options": [
+                    {"value": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+                    {"value": "gemini-helium-medium", "name": "Gemini Helium (Medium)"},
+                ],
+            },
+            {
+                "id": "thought_level",
+                "name": "Thinking Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": current_effort,
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"},
+                    {"value": "xhigh", "name": "Extra"},
+                ],
+            },
+            {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": current_mode,
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "accept-edits", "name": "Accept edits"},
+                    {"value": "auto", "name": "Auto"},
+                    {"value": "plan", "name": "Plan"},
+                ],
+            },
+        ]
 
-    signal.signal(signal.SIGINT, on_sigint)
+    def session_state(sid):
+        return {
+            "sessionId": sid,
+            "models": {
+                "currentModelId": current_model,
+                "availableModels": [
+                    {"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+                    {"modelId": "gemini-helium-medium", "name": "Gemini Helium (Medium)"},
+                ],
+            },
+            "modes": {
+                "currentModeId": current_mode,
+                "availableModes": [
+                    {"id": "default", "name": "Default"},
+                    {"id": "accept-edits", "name": "Accept edits"},
+                    {"id": "auto", "name": "Auto"},
+                    {"id": "plan", "name": "Plan"},
+                ],
+            },
+            "configOptions": config_options(),
+        }
+
+    def send_update(sid, update):
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": update,
+            },
+        })
 
     while True:
         msg = read_msg()
         if msg is None:
             break
-        if msg.get("event") != "user":
-            sys.stderr.write('error: stream input message is missing the "event" field\n')
+        if msg.get("jsonrpc") != "2.0":
+            sys.stderr.write("error: missing jsonrpc 2.0\n")
             sys.stderr.flush()
             sys.exit(1)
-        content = (msg.get("message") or {}).get("content")
-        if not isinstance(content, str):
-            sys.stderr.write("error: expected string message.content\n")
-            sys.stderr.flush()
-            sys.exit(1)
-        text = content
 
-        if text == "TRIGGER_CANCEL":
-            cancel_mode["kind"] = "cancelled"
-            send({"event": "init", "init": {"conversation_id": "agy-conv-1", "model": "gemini-4-neon"}})
-            send({"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "planner_response", "text_delta": "Working..."}})
-            while True:
-                signal.pause()
+        method = msg.get("method")
+        mid = msg.get("id")
+        params = msg.get("params") or {}
 
-        if text == "TRIGGER_CANCEL_INTERRUPTED":
-            cancel_mode["kind"] = "interrupted"
-            send({"event": "init", "init": {"conversation_id": "agy-conv-1", "model": "gemini-4-neon"}})
-            send({"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "planner_response", "text_delta": "Working interrupted..."}})
-            while True:
-                signal.pause()
-
-        if text == "TRIGGER_FINAL_ONLY":
+        if method == "initialize":
+            client_caps = params.get("clientCapabilities") or {}
             send({
-                "event": "result",
+                "jsonrpc": "2.0",
+                "id": mid,
                 "result": {
-                    "status": "SUCCESS",
-                    "conversation_id": "agy-conv-1",
-                    "response": "Final-only reply",
-                    "usage": {"input_tokens": 100, "output_tokens": 25, "total_tokens": 125},
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "loadSession": True,
+                        "sessionCapabilities": {"load": {}, "resume": {}, "list": {}, "close": {}},
+                    },
+                    "agentInfo": {"name": "Mock Antigravity ACP", "version": "1.0.0"},
                 },
             })
-            continue
-
-        send({"event": "init", "init": {"conversation_id": "agy-conv-1", "model": "gemini-4-neon"}})
-        send({"event": "step_update", "step_update": {"conversation_id": "agy-conv-1", "step_index": 0, "state": "DONE", "step_type": "user_input"}})
-        send({
-            "event": "step_update",
-            "step_update": {
-                "conversation_id": "agy-conv-1",
-                "step_index": 1,
-                "state": "ACTIVE",
-                "step_type": "run_command",
-                "tool_info": {"name": "read_file", "parameters": {"path": "README.md"}},
-            },
-        })
-        send({
-            "event": "step_update",
-            "step_update": {
-                "conversation_id": "agy-conv-1",
-                "step_index": 1,
-                "state": "DONE",
-                "step_type": "run_command",
-                "tool_info": {"name": "read_file", "parameters": {"path": "README.md"}, "output": "# buffer-chat"},
-            },
-        })
-        send({
-            "event": "step_update",
-            "step_update": {
-                "conversation_id": "agy-conv-1",
-                "step_index": 3,
-                "state": "DONE",
-                "step_type": "write_file",
-                "tool_info": {
-                    "name": "write_file",
-                    "parameters": {"Path": "lua/example.lua", "Content": "local x = 1\nreturn x"},
+        elif method == "session/new":
+            send({"jsonrpc": "2.0", "id": mid, "result": session_state(session_id)})
+        elif method == "session/load" or method == "session/resume":
+            session_id = params.get("sessionId") or session_id
+            if method == "session/load":
+                send_update(session_id, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Old agy prompt"}})
+                send_update(session_id, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Old agy answer"}})
+            send({"jsonrpc": "2.0", "id": mid, "result": session_state(session_id)})
+        elif method == "session/list":
+            delay_ms = int(os.environ.get("MOCK_AGY_LIST_DELAY_MS", "0") or "0")
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "sessions": [
+                        {"sessionId": "agy-old", "title": "Older", "cwd": params.get("cwd", ""), "updatedAt": "2026-12-17T08:12:00Z"},
+                        {"sessionId": "agy-new", "title": "Newest", "cwd": params.get("cwd", ""), "updatedAt": "2026-12-19T19:59:00Z"},
+                    ]
                 },
-            },
-        })
-        send({"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "planner_response", "thinking_delta": "Thinking line 1\nThinking line 2"}})
-        send({"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "planner_response", "text_delta": "Here is code:\n```lua\nlocal a = 1\n"}})
-        send({"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "planner_response", "text_delta": "print(a)\n```\nDone!"}})
-        send({
-            "event": "result",
-            "result": {
-                "status": "SUCCESS",
-                "conversation_id": "agy-conv-1",
-                "response": "Should not duplicate streamed text",
-                "usage": {"input_tokens": 200, "output_tokens": 50, "total_tokens": 250},
-            },
-        })
+            })
+        elif method == "session/set_mode":
+            current_mode = params.get("modeId") or current_mode
+            send({"jsonrpc": "2.0", "id": mid, "result": session_state(session_id)})
+        elif method == "session/set_model":
+            current_model = params.get("modelId") or current_model
+            send({"jsonrpc": "2.0", "id": mid, "result": session_state(session_id)})
+        elif method == "session/set_config_option":
+            cid = params.get("configId")
+            val = params.get("value")
+            if cid == "mode":
+                current_mode = val
+            elif cid == "model":
+                current_model = val
+            elif cid == "thought_level":
+                current_effort = val
+            send({"jsonrpc": "2.0", "id": mid, "result": session_state(session_id)})
+        elif method == "session/cancel":
+            if pending_cancel["id"] is not None:
+                send({"jsonrpc": "2.0", "id": pending_cancel["id"], "result": {"stopReason": "cancelled"}})
+                pending_cancel["id"] = None
+        elif method == "session/prompt":
+            prompt_blocks = params.get("prompt") or []
+            text = "".join(b.get("text", "") for b in prompt_blocks if isinstance(b, dict))
+            if text == "TRIGGER_CANCEL":
+                pending_cancel["id"] = mid
+                send_update(session_id, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Working..."}})
+                continue
+            if text == "TRIGGER_PERM":
+                send({
+                    "jsonrpc": "2.0",
+                    "id": 9001,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "toolCall": {"toolCallId": "tc-perm", "title": "run_command: ls", "kind": "execute"},
+                        "options": [
+                            {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "allow_always", "name": "Allow always", "kind": "allow_always"},
+                            {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+                        ],
+                    },
+                })
+                resp = read_msg()
+                outcome = ((resp or {}).get("result") or {}).get("outcome") or {}
+                send_update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"Permission:{outcome.get('outcome')}:{outcome.get('optionId')}"},
+                })
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+            if text == "TRIGGER_QUESTION":
+                send({
+                    "jsonrpc": "2.0",
+                    "id": 9002,
+                    "method": "session/request_user_input",
+                    "params": {
+                        "sessionId": session_id,
+                        "title": "Pick a color",
+                        "questions": [
+                            {
+                                "id": "color",
+                                "question": "Color?",
+                                "options": [
+                                    {"label": "Red", "value": "red"},
+                                    {"label": "Blue", "value": "blue"},
+                                ],
+                            }
+                        ],
+                    },
+                })
+                resp = read_msg()
+                answers = ((resp or {}).get("result") or {}).get("answers") or {}
+                send_update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"Answer:{answers.get('color')}"},
+                })
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+            if text == "TRIGGER_ELICITATION":
+                elicit_cap = (client_caps.get("elicitation") or {}) if isinstance(client_caps, dict) else {}
+                if not isinstance(elicit_cap.get("form"), dict):
+                    send_update(session_id, {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "NoElicitationCapability"},
+                    })
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                    continue
+                send({
+                    "jsonrpc": "2.0",
+                    "id": 9003,
+                    "method": "elicitation/create",
+                    "params": {
+                        "sessionId": session_id,
+                        "mode": "form",
+                        "message": "Configure test run",
+                        "requestedSchema": {
+                            "type": "object",
+                            "properties": {
+                                "style": {
+                                    "type": "string",
+                                    "title": "Reply style?",
+                                    "oneOf": [
+                                        {"const": "concise", "title": "Concise"},
+                                        {"const": "detailed", "title": "Detailed"},
+                                        {"type": "string", "title": "Other"},
+                                    ],
+                                },
+                                "tasks": {
+                                    "type": "array",
+                                    "title": "Tasks?",
+                                    "minItems": 1,
+                                    "items": {
+                                        "anyOf": [
+                                            {"const": "code", "title": "Coding"},
+                                            {"const": "debug", "title": "Debugging"},
+                                            {"const": "docs", "title": "Docs"},
+                                        ]
+                                    },
+                                },
+                                "confirm": {
+                                    "type": "boolean",
+                                    "title": "Enable verbose?",
+                                    "default": True,
+                                },
+                                "retries": {
+                                    "type": "integer",
+                                    "title": "Retries?",
+                                    "default": 2,
+                                },
+                                "note": {
+                                    "type": "string",
+                                    "title": "Optional note",
+                                },
+                            },
+                            "required": ["style", "tasks", "confirm", "retries"],
+                        },
+                    },
+                })
+                resp = read_msg()
+                res = (resp or {}).get("result") or {}
+                action = res.get("action")
+                content = res.get("content") or {}
+                send_update(session_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": f"Elicitation:{action}:{json.dumps(content, sort_keys=True)}",
+                    },
+                })
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+
+            send_update(session_id, {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "title": "read_file README.md",
+                "kind": "read",
+                "status": "in_progress",
+            })
+            send_update(session_id, {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-1",
+                "status": "completed",
+                "rawOutput": "# buffer-chat",
+            })
+            send_update(session_id, {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-2",
+                "title": "write_file lua/example.lua",
+                "kind": "edit",
+                "status": "completed",
+                "content": [
+                    {"type": "diff", "path": "lua/example.lua", "oldText": "", "newText": "local x = 1\nreturn x"},
+                ],
+            })
+            send_update(session_id, {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "Thinking line 1\nThinking line 2"},
+            })
+            send_update(session_id, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Here is code:\n```lua\nlocal a = 1\n"},
+            })
+            send_update(session_id, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "print(a)\n```\nDone!"},
+            })
+            send_update(session_id, {
+                "sessionUpdate": "usage_update",
+                "used": 250,
+                "size": 200000,
+                "cost": {"amount": 0.015, "currency": "USD"},
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
 
 
 def run_claude():
@@ -342,6 +570,7 @@ def run_codex():
             continue
 
         if method == "initialize":
+            client_caps = params.get("clientCapabilities") or {}
             send({
                 "id": msg_id,
                 "result": {

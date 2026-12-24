@@ -88,25 +88,62 @@ end
 
 ---@param name? string
 ---@param input? any
+---@param cwd? string
 ---@return string
-local function format_tool_title(name, input)
+local function format_tool_title(name, input, cwd)
   local tool = tostring(name or "tool")
+  local mcp_server, mcp_tool = tool:match("^mcp__([^_]+)__(.+)$")
+  if mcp_server and mcp_tool then
+    tool = mcp_server .. "." .. mcp_tool
+  end
   if type(input) == "table" then
     if input.file_path then
-      return tool .. " " .. tostring(input.file_path)
+      return tool .. " " .. util.shorten_path(tostring(input.file_path), cwd)
     elseif input.path then
-      return tool .. " " .. tostring(input.path)
+      return tool .. " " .. util.shorten_path(tostring(input.path), cwd)
     elseif input.command then
       local c = tostring(input.command):gsub("[\r\n]+", " ")
-      if #c > 60 then
-        c = c:sub(1, 57) .. "..."
-      end
-      return tool .. ": " .. c
+      local cut, was_cut = util.truncate_chars(c, 57)
+      return tool .. ": " .. (was_cut and (cut .. "...") or cut)
     elseif input.pattern then
-      return tool .. " " .. tostring(input.pattern)
+      local p = tostring(input.pattern):gsub("[\r\n]+", " ")
+      local cut, was_cut = util.truncate_chars(p, 57)
+      return tool .. " " .. (was_cut and (cut .. "...") or cut)
+    elseif input.query then
+      local q = tostring(input.query):gsub("[\r\n]+", " ")
+      local cut, was_cut = util.truncate_chars(q, 57)
+      return tool .. " " .. (was_cut and (cut .. "...") or cut)
+    elseif input.url then
+      local u = tostring(input.url):gsub("[\r\n]+", " ")
+      local cut, was_cut = util.truncate_chars(u, 57)
+      return tool .. " " .. (was_cut and (cut .. "...") or cut)
+    elseif input.description then
+      local d = tostring(input.description):gsub("[\r\n]+", " ")
+      local cut, was_cut = util.truncate_chars(d, 50)
+      local st = type(input.subagent_type) == "string" and input.subagent_type ~= "" and (" (" .. input.subagent_type .. ")") or ""
+      return tool .. st .. ": " .. (was_cut and (cut .. "...") or cut)
     end
   end
   return tool
+end
+
+---@param input? any
+---@param cwd? string
+---@return table[]?
+local function extract_tool_locations(input, cwd)
+  if type(input) ~= "table" then
+    return nil
+  end
+  local path = input.file_path or input.path
+  if type(path) ~= "string" or path == "" then
+    return nil
+  end
+  return {
+    {
+      path = util.shorten_path(path, cwd),
+      line = tonumber(input.offset or input.start_line),
+    },
+  }
 end
 
 ---@param name? string
@@ -114,7 +151,7 @@ end
 local function infer_tool_kind(name)
   if name == "Bash" or name == "PowerShell" then
     return "execute"
-  elseif name == "Read" or name == "Glob" or name == "Grep" then
+  elseif name == "Read" or name == "Glob" or name == "Grep" or name == "WebSearch" or name == "WebFetch" then
     return "read"
   elseif name == "Edit" or name == "Write" or name == "MultiEdit" then
     return "edit"
@@ -124,12 +161,13 @@ end
 
 ---@param name? string
 ---@param input? any
+---@param cwd? string
 ---@return table[]?
-local function extract_tool_content(name, input)
+local function extract_tool_content(name, input, cwd)
   if type(input) ~= "table" then
     return nil
   end
-  local path = tostring(input.file_path or input.path or "file")
+  local path = util.shorten_path(tostring(input.file_path or input.path or "file"), cwd)
   if name == "Write" and type(input.content) == "string" and input.content ~= "" then
     return {
       {
@@ -176,6 +214,9 @@ local function extract_tool_result(content)
     for _, item in ipairs(content) do
       if type(item) == "table" and type(item.text) == "string" then
         parts[#parts + 1] = item.text
+      elseif type(item) == "table" and item.type == "image" then
+        local mime = (type(item.source) == "table" and item.source.media_type) or item.media_type or "image"
+        parts[#parts + 1] = string.format("[image: %s]", tostring(mime))
       elseif type(item) == "string" then
         parts[#parts + 1] = item
       end
@@ -463,6 +504,10 @@ function ClaudeDriver:start(resume_session_id, cb)
     return
   end
 
+  if resume_session_id and resume_session_id ~= "" then
+    self:_replay_transcript(resume_session_id)
+  end
+
   cb(nil, {
     session_id = self._session_id,
     models = {
@@ -507,6 +552,82 @@ function ClaudeDriver:start(resume_session_id, cb)
   end)
 end
 
+---@param session_id string
+function ClaudeDriver:_replay_transcript(session_id)
+  if session_id:find("[/\\]") or session_id:find("..", 1, true) then
+    return
+  end
+  local path = nil
+  for _, dir in ipairs(candidate_project_dirs(self._opts.cwd or "")) do
+    local candidate = dir .. "/" .. session_id .. ".jsonl"
+    if vim.fn.filereadable(candidate) == 1 then
+      path = candidate
+      break
+    end
+  end
+  if not path then
+    return
+  end
+  local f = io.open(path, "r")
+  if not f then
+    return
+  end
+  for line in f:lines() do
+    if line ~= "" then
+      local ok, obj = pcall(vim.json.decode, line, { luanil = { object = true, array = true } })
+      if ok and type(obj) == "table" and type(obj.message) == "table" then
+        if obj.type == "user" then
+          local c = obj.message.content
+          if type(c) == "string" and c ~= "" then
+            self:_emit({ type = "user", text = c, replayed = true })
+          elseif type(c) == "table" then
+            local text_parts = {}
+            for _, blk in ipairs(c) do
+              if type(blk) == "table" then
+                if blk.type == "text" and type(blk.text) == "string" and blk.text ~= "" then
+                  text_parts[#text_parts + 1] = blk.text
+                elseif blk.type == "tool_result" and blk.tool_use_id then
+                  self:_emit({
+                    type = "tool_call",
+                    id = blk.tool_use_id,
+                    status = blk.is_error and "failed" or "completed",
+                    raw_output = extract_tool_result(blk.content),
+                  })
+                end
+              end
+            end
+            if #text_parts > 0 then
+              self:_emit({ type = "user", text = table.concat(text_parts, "\n"), replayed = true })
+            end
+          end
+        elseif obj.type == "assistant" and type(obj.message.content) == "table" then
+          for _, blk in ipairs(obj.message.content) do
+            if type(blk) == "table" then
+              if blk.type == "thinking" and type(blk.thinking) == "string" and blk.thinking ~= "" then
+                self:_emit({ type = "thought_delta", text = blk.thinking })
+              elseif blk.type == "tool_use" and blk.id then
+                self:_emit({
+                  type = "tool_call",
+                  id = blk.id,
+                  title = format_tool_title(blk.name, blk.input, self._opts.cwd),
+                  tool_kind = infer_tool_kind(blk.name),
+                  status = "completed",
+                  raw_input = blk.input,
+                  content = extract_tool_content(blk.name, blk.input, self._opts.cwd),
+                  locations = extract_tool_locations(blk.input, self._opts.cwd),
+                })
+              elseif blk.type == "text" and type(blk.text) == "string" and blk.text ~= "" then
+                self:_emit({ type = "assistant_delta", text = blk.text })
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  f:close()
+end
+
 ---@param msg string
 function ClaudeDriver:_fail_pending(msg)
   local ctrls = self._pending_controls
@@ -546,6 +667,7 @@ function ClaudeDriver:_on_line(line)
   util.log("<<<", msg)
 
   local mtype = msg.type
+  local parent_id = (type(msg.parent_tool_use_id) == "string" and msg.parent_tool_use_id ~= "") and msg.parent_tool_use_id or nil
   if mtype == "system" then
     if msg.subtype == "init" then
       if type(msg.session_id) == "string" and msg.session_id ~= "" then
@@ -576,22 +698,41 @@ function ClaudeDriver:_on_line(line)
         self._skills = merge_named_entries(self._skills, skills)
         self:_emit({ type = "skills", skills = self._skills })
       end
+    elseif msg.subtype == "compact_boundary" then
+      local meta = type(msg.compact_metadata) == "table" and msg.compact_metadata or {}
+      local text = "Context compacted"
+      if type(meta.pre_tokens) == "number" then
+        text = text .. string.format(" (from %s tokens)", util.format_tokens(meta.pre_tokens))
+      end
+      self:_emit({ type = "notice", level = "info", tag = "compaction", text = text })
+    elseif msg.subtype == "status" and type(msg.status) == "string" and msg.status ~= "" then
+      self:_emit({ type = "notice", level = "info", text = "Status: " .. msg.status })
+    elseif msg.subtype == "task_started" then
+      local desc = type(msg.description) == "string" and msg.description ~= "" and msg.description or tostring(msg.task_id or "task")
+      self:_emit({ type = "notice", level = "info", text = "Task started: " .. desc })
+    elseif msg.subtype == "task_notification" then
+      local summary = type(msg.summary) == "string" and msg.summary ~= "" and msg.summary or tostring(msg.status or "done")
+      local level = msg.status == "failed" and "error" or "info"
+      self:_emit({ type = "notice", level = level, text = "Task update: " .. summary })
+    elseif msg.subtype == "hook_response" and (msg.outcome == "error" or (type(msg.exit_code) == "number" and msg.exit_code ~= 0)) then
+      local detail = tostring(msg.stderr or msg.hook_name or "hook failed")
+      self:_emit({ type = "notice", level = "warn", text = "Hook error: " .. detail })
     end
     return
   end
 
   if mtype == "stream_event" and type(msg.event) == "table" then
-    self:_handle_stream_event(msg.event)
+    self:_handle_stream_event(msg.event, parent_id)
     return
   end
 
   if mtype == "assistant" and type(msg.message) == "table" then
-    self:_handle_assistant_message(msg.message)
+    self:_handle_assistant_message(msg.message, parent_id)
     return
   end
 
   if mtype == "user" and type(msg.message) == "table" then
-    self:_handle_user_message(msg.message)
+    self:_handle_user_message(msg.message, parent_id)
     return
   end
 
@@ -603,7 +744,27 @@ function ClaudeDriver:_on_line(line)
     if type(msg.usage) == "table" then
       local u = msg.usage
       local used = (u.input_tokens or 0) + (u.output_tokens or 0) + (u.cache_read_input_tokens or 0) + (u.cache_creation_input_tokens or 0)
-      self:_emit({ type = "usage", used = used, cost = msg.total_cost_usd })
+      local size = nil
+      if type(msg.modelUsage) == "table" then
+        for _, mu in pairs(msg.modelUsage) do
+          if type(mu) == "table" and type(mu.contextWindow) == "number" then
+            size = mu.contextWindow
+            break
+          end
+        end
+      end
+      self:_emit({
+        type = "usage",
+        used = used,
+        size = size,
+        cost = msg.total_cost_usd,
+        duration_ms = type(msg.duration_ms) == "number" and msg.duration_ms or nil,
+        num_turns = type(msg.num_turns) == "number" and msg.num_turns or nil,
+        input_tokens = u.input_tokens,
+        output_tokens = u.output_tokens,
+        cache_read_tokens = u.cache_read_input_tokens,
+        cache_creation_tokens = u.cache_creation_input_tokens,
+      })
     end
 
     local cb = self._active_turn_cb
@@ -659,7 +820,8 @@ function ClaudeDriver:_on_line(line)
 end
 
 ---@param ev table
-function ClaudeDriver:_handle_stream_event(ev)
+---@param parent_id? string
+function ClaudeDriver:_handle_stream_event(ev, parent_id)
   local etype = ev.type
   if etype == "message_start" then
     self._stream_blocks = {}
@@ -678,22 +840,27 @@ function ClaudeDriver:_handle_stream_event(ev)
       self:_emit({
         type = "tool_call",
         id = blk.id,
-        title = format_tool_title(blk.name, blk.input),
+        title = format_tool_title(blk.name, blk.input, self._opts.cwd),
         tool_kind = infer_tool_kind(blk.name),
         status = "in_progress",
         raw_input = blk.input,
-        content = extract_tool_content(blk.name, blk.input),
+        content = extract_tool_content(blk.name, blk.input, self._opts.cwd),
+        locations = extract_tool_locations(blk.input, self._opts.cwd),
+        parent_id = parent_id,
       })
+    elseif blk.type == "redacted_thinking" then
+      self._msg_streamed_thought = true
+      self:_emit({ type = "thought_delta", text = "[redacted thinking]", parent_id = parent_id })
     end
   elseif etype == "content_block_delta" and type(ev.delta) == "table" then
     local delta = ev.delta
     if delta.type == "text_delta" and type(delta.text) == "string" and delta.text ~= "" then
       self._msg_streamed_text = true
       self._turn_streamed_text = true
-      self:_emit({ type = "assistant_delta", text = delta.text })
+      self:_emit({ type = "assistant_delta", text = delta.text, parent_id = parent_id })
     elseif delta.type == "thinking_delta" and type(delta.thinking) == "string" and delta.thinking ~= "" then
       self._msg_streamed_thought = true
-      self:_emit({ type = "thought_delta", text = delta.thinking })
+      self:_emit({ type = "thought_delta", text = delta.thinking, parent_id = parent_id })
     elseif delta.type == "input_json_delta" and type(delta.partial_json) == "string" then
       local idx = ev.index or 0
       local blk = self._stream_blocks[idx]
@@ -710,11 +877,13 @@ function ClaudeDriver:_handle_stream_event(ev)
         self:_emit({
           type = "tool_call",
           id = blk.id,
-          title = format_tool_title(blk.name, decoded),
+          title = format_tool_title(blk.name, decoded, self._opts.cwd),
           tool_kind = infer_tool_kind(blk.name),
           status = "in_progress",
           raw_input = decoded,
-          content = extract_tool_content(blk.name, decoded),
+          content = extract_tool_content(blk.name, decoded, self._opts.cwd),
+          locations = extract_tool_locations(decoded, self._opts.cwd),
+          parent_id = parent_id,
         })
         if blk.name == "TodoWrite" then
           local entries = todos_to_plan(decoded.todos)
@@ -728,25 +897,30 @@ function ClaudeDriver:_handle_stream_event(ev)
 end
 
 ---@param message table
-function ClaudeDriver:_handle_assistant_message(message)
+---@param parent_id? string
+function ClaudeDriver:_handle_assistant_message(message, parent_id)
   local content = message.content
   if type(content) == "table" then
     for _, blk in ipairs(content) do
       if type(blk) == "table" then
         if blk.type == "text" and type(blk.text) == "string" and blk.text ~= "" and not self._msg_streamed_text then
           self._turn_streamed_text = true
-          self:_emit({ type = "assistant_delta", text = blk.text })
+          self:_emit({ type = "assistant_delta", text = blk.text, parent_id = parent_id })
         elseif blk.type == "thinking" and type(blk.thinking) == "string" and blk.thinking ~= "" and not self._msg_streamed_thought then
-          self:_emit({ type = "thought_delta", text = blk.thinking })
+          self:_emit({ type = "thought_delta", text = blk.thinking, parent_id = parent_id })
+        elseif blk.type == "redacted_thinking" and not self._msg_streamed_thought then
+          self:_emit({ type = "thought_delta", text = "[redacted thinking]", parent_id = parent_id })
         elseif blk.type == "tool_use" and blk.id then
           self:_emit({
             type = "tool_call",
             id = blk.id,
-            title = format_tool_title(blk.name, blk.input),
+            title = format_tool_title(blk.name, blk.input, self._opts.cwd),
             tool_kind = infer_tool_kind(blk.name),
             status = "in_progress",
             raw_input = blk.input,
-            content = extract_tool_content(blk.name, blk.input),
+            content = extract_tool_content(blk.name, blk.input, self._opts.cwd),
+            locations = extract_tool_locations(blk.input, self._opts.cwd),
+            parent_id = parent_id,
           })
           if blk.name == "TodoWrite" and type(blk.input) == "table" then
             local entries = todos_to_plan(blk.input.todos)
@@ -763,7 +937,8 @@ function ClaudeDriver:_handle_assistant_message(message)
 end
 
 ---@param message table
-function ClaudeDriver:_handle_user_message(message)
+---@param parent_id? string
+function ClaudeDriver:_handle_user_message(message, parent_id)
   local content = message.content
   if type(content) ~= "table" then
     return
@@ -775,9 +950,55 @@ function ClaudeDriver:_handle_user_message(message)
         id = blk.tool_use_id,
         status = blk.is_error and "failed" or "completed",
         raw_output = extract_tool_result(blk.content),
+        parent_id = parent_id,
       })
     end
   end
+end
+
+---@param tool_name string
+---@param input any
+---@return table
+local function build_fallback_permission_update(tool_name, input)
+  local rule = { toolName = tool_name }
+  if (tool_name == "Bash" or tool_name == "PowerShell") and type(input) == "table" and type(input.command) == "string" then
+    local prefix, is_prefix = util.extract_command_prefix(input.command)
+    if prefix and prefix ~= "" then
+      rule.ruleContent = is_prefix and (prefix .. ":*") or prefix
+    end
+  end
+  return {
+    type = "addRules",
+    behavior = "allow",
+    destination = "localSettings",
+    rules = { rule },
+  }
+end
+
+---@param suggestions table[]
+---@return string
+local function format_permission_suggestions_label(suggestions)
+  local first = type(suggestions) == "table" and suggestions[1] or nil
+  if type(first) ~= "table" then
+    return "Always allow"
+  end
+  if first.type == "setMode" and type(first.mode) == "string" and first.mode ~= "" then
+    return "Always allow (mode: " .. first.mode .. ")"
+  end
+  if (first.type == "addRules" or first.type == "replaceRules") and type(first.rules) == "table" and type(first.rules[1]) == "table" then
+    local r = first.rules[1]
+    local tname = type(r.toolName) == "string" and r.toolName or nil
+    local content = type(r.ruleContent) == "string" and r.ruleContent ~= "" and r.ruleContent or nil
+    if tname and content then
+      return string.format("Always allow: %s(%s)", tname, content)
+    elseif tname then
+      return "Always allow: " .. tname
+    end
+  end
+  if first.type == "addDirectories" and type(first.directories) == "table" and type(first.directories[1]) == "string" then
+    return "Always allow directory: " .. first.directories[1]
+  end
+  return "Always allow"
 end
 
 ---@param msg table
@@ -787,19 +1008,89 @@ function ClaudeDriver:_handle_control_request(msg)
 
   if req.subtype == "can_use_tool" then
     local tool_name = req.tool_name or req.display_name or "Tool"
-    local title = format_tool_title(tool_name, req.input)
+    if tool_name == "AskUserQuestion" and type(req.input) == "table" and type(req.input.questions) == "table" then
+      local questions = {}
+      for i, q in ipairs(req.input.questions) do
+        if type(q) == "table" then
+          local opts = {}
+          if type(q.options) == "table" then
+            for _, o in ipairs(q.options) do
+              if type(o) == "table" then
+                opts[#opts + 1] = {
+                  label = tostring(o.label or o.value or ""),
+                  description = type(o.description) == "string" and o.description or nil,
+                  value = tostring(o.label or o.value or ""),
+                }
+              elseif type(o) == "string" then
+                opts[#opts + 1] = { label = o, value = o }
+              end
+            end
+          end
+          questions[#questions + 1] = {
+            id = tostring(q.question or q.header or ("q" .. tostring(i))),
+            header = type(q.header) == "string" and q.header or nil,
+            question = tostring(q.question or q.header or "Question"),
+            options = opts,
+            is_other = true,
+            is_multi_select = q.multiSelect == true or q.is_multi_select == true,
+          }
+        end
+      end
+      self:_emit({
+        type = "question",
+        title = questions[1] and questions[1].question or "Question",
+        questions = questions,
+        respond = function(option)
+          local decision
+          if option and type(option.answers) == "table" then
+            local normalized_answers = {}
+            for k, v in pairs(option.answers) do
+              if type(v) == "table" then
+                local parts = {}
+                for _, item in ipairs(v) do
+                  parts[#parts + 1] = tostring(item)
+                end
+                normalized_answers[k] = table.concat(parts, ", ")
+              else
+                normalized_answers[k] = tostring(v)
+              end
+            end
+            decision = {
+              behavior = "allow",
+              updatedInput = vim.tbl_extend("force", {}, req.input, { answers = normalized_answers }),
+            }
+          else
+            decision = {
+              behavior = "deny",
+              message = "User cancelled question.",
+            }
+          end
+          self:_send_json({
+            type = "control_response",
+            response = {
+              subtype = "success",
+              request_id = req_id,
+              response = decision,
+            },
+          })
+        end,
+      })
+      return
+    end
+    local title = format_tool_title(tool_name, req.input, self._opts.cwd)
+    local suggestions = (type(req.permission_suggestions) == "table" and #req.permission_suggestions > 0)
+        and req.permission_suggestions
+      or { build_fallback_permission_update(tool_name, req.input) }
     local options = {
       { optionId = "allow", name = "Allow", kind = "allow_once" },
-    }
-    if type(req.permission_suggestions) == "table" and #req.permission_suggestions > 0 then
-      options[#options + 1] = {
+      {
         optionId = "allow_always",
-        name = "Allow always",
+        name = format_permission_suggestions_label(suggestions),
         kind = "allow_always",
-        _suggestions = req.permission_suggestions,
-      }
-    end
-    options[#options + 1] = { optionId = "deny", name = "Deny", kind = "reject_once" }
+        _suggestions = suggestions,
+      },
+      { optionId = "deny", name = "Deny", kind = "reject_once" },
+    }
 
     self:_emit({
       type = "permission",

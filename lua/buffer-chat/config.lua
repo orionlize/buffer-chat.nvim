@@ -15,6 +15,7 @@ local M = {}
 ---@field approval_policy? string
 ---@field sandbox? boolean|"read-only"|"workspace-write"|"danger-full-access"
 ---@field dangerously_skip_permissions? boolean
+---@field settings_path? string
 ---@field agent? string
 ---@field add_dirs? string[]
 
@@ -48,6 +49,8 @@ local M = {}
 ---@field max_tool_output_chars integer
 ---@field expand_thoughts boolean
 ---@field expand_tools boolean
+---@field auto_prompt_questions boolean
+---@field auto_prompt_permissions boolean
 ---@field winbar boolean
 ---@field log_file? string
 ---@field completion buffer_chat.CompletionConfig
@@ -73,6 +76,8 @@ M.defaults = {
   max_tool_output_chars = 4000,
   expand_thoughts = false,
   expand_tools = false,
+  auto_prompt_questions = true,
+  auto_prompt_permissions = true,
   winbar = true,
   log_file = nil,
   completion = {

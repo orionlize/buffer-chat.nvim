@@ -107,16 +107,14 @@ run_test("providers resolve direct agy, claude, codex CLIs without ACP adapters"
       add_dirs = { "/tmp/extra" },
     })
     assert_true(agy_res ~= nil and agy_err == nil, "agy resolve failed: " .. tostring(agy_err))
-    assert_true(agy_res.cmd[1] == "agy" and agy_res.cmd[2] == "--input-format", "agy base cmd mismatch")
-    assert_true(not vim.tbl_contains(agy_res.cmd, "-p"), "agy stream-json must not pass -p")
-    assert_true(vim.tbl_contains(agy_res.cmd, "--input-format") and vim.tbl_contains(agy_res.cmd, "stream-json"), "agy stream-json flags missing")
-    assert_true(not vim.tbl_contains(agy_res.cmd, "acp"), "agy must not use acp")
+    assert_true(agy_res.cmd[1] == "agy" and agy_res.cmd[2] == "acp" and agy_res.cmd[3] == "--stdio", "agy base cmd mismatch")
+    assert_true(not vim.tbl_contains(agy_res.cmd, "-p"), "agy acp must not pass -p")
     assert_true(vim.tbl_contains(agy_res.cmd, "--sandbox"), "agy sandbox flag missing")
     assert_true(vim.tbl_contains(agy_res.cmd, "--agent") and vim.tbl_contains(agy_res.cmd, "reviewer"), "agy agent flag missing")
-    assert_true(vim.tbl_contains(agy_res.cmd, "--mode") and vim.tbl_contains(agy_res.cmd, "accept-edits"), "agy mode flag missing")
-    assert_true(vim.tbl_contains(agy_res.cmd, "--model") and vim.tbl_contains(agy_res.cmd, "gemini-4-neon"), "agy model flag missing")
-    assert_true(vim.tbl_contains(agy_res.cmd, "--effort") and vim.tbl_contains(agy_res.cmd, "high"), "agy effort flag missing")
     assert_true(vim.tbl_contains(agy_res.cmd, "--add-dir") and vim.tbl_contains(agy_res.cmd, "/tmp/extra"), "agy add-dir flag missing")
+    assert_true(agy_res.provider_cfg.mode == "accept-edits", "agy mode should be preserved in provider_cfg for ACP")
+    assert_true(agy_res.provider_cfg.model == "gemini-4-neon", "agy model should be preserved in provider_cfg for ACP")
+    assert_true(agy_res.provider_cfg.effort == "high", "agy effort should be preserved in provider_cfg for ACP")
 
     local claude_res, claude_err = providers.resolve("claude", { adapter = "claude", args = { "--verbose" } })
     assert_true(claude_res ~= nil and claude_err == nil, "claude resolve failed: " .. tostring(claude_err))
@@ -230,7 +228,10 @@ run_test("codex app-server lifecycle: stream, tool output delta, diff, plan, app
   v.session:apply_mode("read-only")
   assert_true(v.session:mode_label() == "read-only", "codex mode should update to read-only")
 
-  -- Permission request flow
+  -- Permission request flow (manual response with auto_prompt_permissions disabled)
+  local cfg_mod = require("buffer-chat.config")
+  local orig_auto_perm = cfg_mod.options.auto_prompt_permissions
+  cfg_mod.options.auto_prompt_permissions = false
   v:clear_prompt()
   v:append_prompt_text("TRIGGER_PERM")
   v:submit()
@@ -241,6 +242,7 @@ run_test("codex app-server lifecycle: stream, tool output delta, diff, plan, app
   wait_for(function()
     return v.session.state == "idle" and buf_text(v.buf):find("Approved via accept.", 1, true) ~= nil
   end, 5000, "codex approval resolved")
+  cfg_mod.options.auto_prompt_permissions = orig_auto_perm
 
   -- Deduplicated quota error
   v:clear_prompt()
@@ -323,7 +325,10 @@ run_test("claude stream-json lifecycle: partial deltas, dedup, TodoWrite, permis
     return v.session:mode_label() == "acceptEdits" and v.session.models.currentModelId == "opus"
   end, 3000, "claude mode and model switched")
 
-  -- Permission request
+  -- Permission request (manual allow_always with auto_prompt_permissions disabled)
+  local cfg_mod = require("buffer-chat.config")
+  local orig_auto_perm = cfg_mod.options.auto_prompt_permissions
+  cfg_mod.options.auto_prompt_permissions = false
   v:clear_prompt()
   v:append_prompt_text("TRIGGER_PERM")
   v:submit()
@@ -334,6 +339,7 @@ run_test("claude stream-json lifecycle: partial deltas, dedup, TodoWrite, permis
   wait_for(function()
     return v.session.state == "idle" and buf_text(v.buf):find("Permission:allow:true", 1, true) ~= nil
   end, 5000, "claude permission allowed with updatedInput")
+  cfg_mod.options.auto_prompt_permissions = orig_auto_perm
 
   -- Cancel
   v:clear_prompt()
@@ -350,11 +356,12 @@ run_test("claude stream-json lifecycle: partial deltas, dedup, TodoWrite, permis
   vim.api.nvim_buf_delete(v.buf, { force = true })
 end)
 
-run_test("agy stream-json lifecycle: streaming, final-only fallback, usage, SIGINT cancel", function()
+run_test("agy acp lifecycle: streaming, diff, usage, permission, question, cancel", function()
   local v = bc.open({ provider = "mock_agy", cwd = root })
   wait_for(function()
     return v.session.state == "idle"
   end, 5000, "agy ready")
+  assert_true(v.session:mode_label() == "auto", "agy new session should default permission mode to auto, got " .. tostring(v.session:mode_label()))
 
   v:append_prompt_text("Hello agy")
   v:submit()
@@ -363,9 +370,7 @@ run_test("agy stream-json lifecycle: streaming, final-only fallback, usage, SIGI
   end, 5000, "agy turn finished")
 
   local text = buf_text(v.buf)
-  assert_true(v.session.session_id == "agy-conv-1", "agy conversation_id should populate session_id")
-  assert_true(text:find("Should not duplicate", 1, true) == nil, "agy result must not duplicate streamed text")
-  assert_true(text:find("%[completed%] Step") == nil, "agy non-tool step_update must not render Step block:\n" .. text)
+  assert_true(v.session.session_id == "agy-conv-1", "agy sessionId should populate session_id")
   assert_true(text:find("▸ %[completed%] read_file README%.md") ~= nil, "agy read_file title should include file path:\n" .. text)
   assert_true(text:find("▸ %[completed%] write_file lua/example%.lua") ~= nil, "agy write_file title should include file path:\n" .. text)
   local write_blk_id = nil
@@ -379,18 +384,129 @@ run_test("agy stream-json lifecycle: streaming, final-only fallback, usage, SIGI
   v.session:toggle_block(write_blk_id)
   local expanded_agy = buf_text(v.buf)
   assert_true(expanded_agy:find("```diff", 1, true) ~= nil, "expanded write_file should render diff fence:\n" .. expanded_agy)
-  assert_true(expanded_agy:find("+ local x = 1", 1, true) ~= nil, "expanded write_file should include added line:\n" .. expanded_agy)
-  assert_true(expanded_agy:find("  input:", 1, true) == nil, "expanded write_file should not duplicate raw JSON input:\n" .. expanded_agy)
+  assert_true(expanded_agy:find("+local x = 1", 1, true) ~= nil, "expanded write_file should include added line:\n" .. expanded_agy)
   v.session:toggle_block(write_blk_id)
   assert_true(v.session.usage ~= nil and v.session.usage.used == 250, "agy usage mismatch")
+  assert_true(v.session.usage.size == 200000 and v.session.usage.cost == 0.015, "agy usage size/cost mismatch")
 
+  -- In-place mode / model / effort switches without restarting process
+  v.session:apply_mode("accept-edits")
+  v.session:apply_model("gemini-helium-medium")
+  v.session:apply_config_option("thought_level", "low")
+  wait_for(function()
+    return v.session:mode_label() == "accept-edits" and v.session.models.currentModelId == "gemini-helium-medium"
+  end, 3000, "agy mode and model switched in-place")
+
+  -- Permission request over ACP (auto-pops up when in the chat buffer)
+  local orig_select = vim.ui.select
+  local perm_select_calls = 0
+  local perm_prompt_seen = nil
+  vim.ui.select = function(items, opts, on_choice)
+    perm_select_calls = perm_select_calls + 1
+    perm_prompt_seen = opts and opts.prompt or nil
+    on_choice(items[1])
+  end
   v:clear_prompt()
-  v:append_prompt_text("TRIGGER_FINAL_ONLY")
+  v:append_prompt_text("TRIGGER_PERM")
   v:submit()
   wait_for(function()
-    return v.session.state == "idle" and buf_text(v.buf):find("Final%-only reply") ~= nil
-  end, 5000, "agy final-only fallback reply rendered")
+    return v.session.state == "idle" and buf_text(v.buf):find("Permission:selected:allow_once", 1, true) ~= nil
+  end, 5000, "agy permission auto-resolved in current buffer")
+  vim.ui.select = orig_select
+  assert_true(perm_select_calls == 1, "expected permission auto-popup select to fire once, got " .. tostring(perm_select_calls))
+  assert_true(type(perm_prompt_seen) == "string" and perm_prompt_seen:find("^Permission: ") ~= nil, "unexpected permission prompt: " .. tostring(perm_prompt_seen))
 
+  -- Question request over ACP (auto-pops up when in the chat buffer)
+  local select_calls = 0
+  vim.ui.select = function(items, _, on_choice)
+    select_calls = select_calls + 1
+    on_choice(items[2])
+  end
+  v:clear_prompt()
+  v:append_prompt_text("TRIGGER_QUESTION")
+  v:submit()
+  wait_for(function()
+    return v.session.state == "idle" and buf_text(v.buf):find("Answer:blue", 1, true) ~= nil
+  end, 5000, "agy question auto-resolved in current buffer")
+  vim.ui.select = orig_select
+  assert_true(select_calls == 1, "expected auto-popup select to fire once, got " .. tostring(select_calls))
+
+  -- Elicitation form request over ACP (single-select, multi-select, boolean, integer, optional string)
+  local orig_input = vim.ui.input
+  local elicit_select_step = 0
+  local elicit_input_step = 0
+  vim.ui.select = function(items, _, on_choice)
+    elicit_select_step = elicit_select_step + 1
+    if elicit_select_step == 1 then
+      -- style: pick Detailed (2)
+      on_choice(items[2])
+    elseif elicit_select_step == 2 then
+      -- tasks multi-select: toggle Coding (1)
+      on_choice(items[1])
+    elseif elicit_select_step == 3 then
+      -- tasks multi-select: toggle Docs (3)
+      on_choice(items[3])
+    elseif elicit_select_step == 4 then
+      -- tasks multi-select: Done (last item)
+      on_choice(items[#items])
+    elseif elicit_select_step == 5 then
+      -- confirm boolean: No (false) (2)
+      on_choice(items[2])
+    else
+      on_choice(nil)
+    end
+  end
+  vim.ui.input = function(_, on_confirm)
+    elicit_input_step = elicit_input_step + 1
+    if elicit_input_step == 1 then
+      -- retries integer
+      on_confirm("3")
+    else
+      -- optional note: empty skips optional key
+      on_confirm("")
+    end
+  end
+  v:clear_prompt()
+  v:append_prompt_text("TRIGGER_ELICITATION")
+  v:submit()
+  wait_for(function()
+    return v.session.state == "idle" and buf_text(v.buf):find("Elicitation:accept:", 1, true) ~= nil
+  end, 5000, "agy elicitation auto-resolved")
+  vim.ui.select = orig_select
+  vim.ui.input = orig_input
+  local elicit_text = buf_text(v.buf)
+  assert_true(
+    elicit_text:find('Elicitation:accept:{"confirm": false, "retries": 3, "style": "detailed", "tasks": ["code", "docs"]}', 1, true) ~= nil,
+    "unexpected elicitation response:\n" .. elicit_text
+  )
+
+  -- Question does NOT auto-popup when user is in another buffer, then resolves manually
+  local other_buf = vim.api.nvim_create_buf(false, true)
+  local bg_select_calls = 0
+  vim.ui.select = function(items, _, on_choice)
+    bg_select_calls = bg_select_calls + 1
+    on_choice(items[1])
+  end
+  v:clear_prompt()
+  v:append_prompt_text("TRIGGER_QUESTION")
+  v:submit()
+  vim.api.nvim_set_current_buf(other_buf)
+  wait_for(function()
+    return v.session.state == "permission" and #v.session.pending_permissions == 1
+  end, 5000, "agy background question pending without auto-popup")
+  vim.wait(80, function()
+    return false
+  end, 20)
+  assert_true(bg_select_calls == 0, "question should not auto-popup while in another buffer")
+  permission.respond(v.session, "select")
+  wait_for(function()
+    return v.session.state == "idle" and buf_text(v.buf):find("Answer:red", 1, true) ~= nil
+  end, 5000, "agy background question resolved manually")
+  vim.ui.select = orig_select
+  vim.api.nvim_set_current_buf(v.buf)
+  vim.api.nvim_buf_delete(other_buf, { force = true })
+
+  -- Cancel via session/cancel notification
   v:clear_prompt()
   v:append_prompt_text("TRIGGER_CANCEL")
   v:submit()
@@ -401,44 +517,8 @@ run_test("agy stream-json lifecycle: streaming, final-only fallback, usage, SIGI
   wait_for(function()
     return v.session.state == "idle" and buf_text(v.buf):find("Turn stopped: cancelled", 1, true) ~= nil
   end, 5000, "agy cancel handled cleanly")
-  -- Wait briefly so mock_agy's exit after CANCELLED is processed and respawn completes
-  wait_for(function()
-    return v.session.driver:is_running() and v.session.state == "idle"
-  end, 5000, "agy respawned and idle after cancel")
+  assert_true(v.session.driver:is_running(), "agy ACP process should stay alive after cancel")
   assert_true(buf_text(v.buf):find("Error:", 1, true) == nil, "agy cancel should not emit error notice:\n" .. buf_text(v.buf))
-
-  -- Continue chatting in the same session after cancel
-  v:clear_prompt()
-  v:append_prompt_text("TRIGGER_FINAL_ONLY")
-  v:submit()
-  wait_for(function()
-    local _, count = buf_text(v.buf):gsub("Final%-only reply", "")
-    return v.session.state == "idle" and count >= 2
-  end, 5000, "agy should continue conversation in same session after cancel")
-
-  -- Cancel when agy reports status=ERROR, error="interrupted", stderr="error: interrupted", exit(1)
-  v:clear_prompt()
-  v:append_prompt_text("TRIGGER_CANCEL_INTERRUPTED")
-  v:submit()
-  wait_for(function()
-    return buf_text(v.buf):find("Working interrupted...", 1, true) ~= nil
-  end, 5000, "agy interrupted cancel turn started")
-  v.session:cancel()
-  wait_for(function()
-    local _, count = buf_text(v.buf):gsub("Turn stopped: cancelled", "")
-    return v.session.state == "idle" and count >= 2
-  end, 5000, "agy interrupted cancel handled cleanly")
-  assert_true(v.session.driver:is_running(), "agy should be running after interrupted cancel")
-  assert_true(buf_text(v.buf):find("Error:", 1, true) == nil, "agy interrupted cancel should not emit error notice:\n" .. buf_text(v.buf))
-
-  -- Continue chatting after interrupted cancel
-  v:clear_prompt()
-  v:append_prompt_text("TRIGGER_FINAL_ONLY")
-  v:submit()
-  wait_for(function()
-    local _, count = buf_text(v.buf):gsub("Final%-only reply", "")
-    return v.session.state == "idle" and count >= 3
-  end, 5000, "agy should continue conversation in same session after interrupted cancel")
 
   vim.api.nvim_buf_delete(v.buf, { force = true })
 end)
@@ -448,11 +528,15 @@ run_test("commands and plugin entrypoint load cleanly", function()
   local global_cmds = vim.api.nvim_get_commands({})
   local buf_only = {
     "BufferChatSend",
-    "BufferChatCancel",
     "BufferChatStop",
     "BufferChatConfig",
-    "BufferChatApprove",
     "BufferChatRef",
+  }
+  local removed = {
+    "BufferChatMode",
+    "BufferChatModel",
+    "BufferChatCancel",
+    "BufferChatApprove",
   }
   for _, name in ipairs({ "BufferChat", "BufferChatResume", "BufferChatLog" }) do
     assert_true(global_cmds[name] ~= nil, "missing global command: " .. name)
@@ -460,8 +544,9 @@ run_test("commands and plugin entrypoint load cleanly", function()
   for _, name in ipairs(buf_only) do
     assert_true(global_cmds[name] == nil, "command should be buffer-local only: " .. name)
   end
-  assert_true(global_cmds["BufferChatMode"] == nil, "BufferChatMode should be removed")
-  assert_true(global_cmds["BufferChatModel"] == nil, "BufferChatModel should be removed")
+  for _, name in ipairs(removed) do
+    assert_true(global_cmds[name] == nil, name .. " should be removed")
+  end
 
   local regular_buf = vim.api.nvim_create_buf(false, true)
   local regular_cmds = vim.api.nvim_buf_get_commands(regular_buf, {})
@@ -474,6 +559,9 @@ run_test("commands and plugin entrypoint load cleanly", function()
   local chat_cmds = vim.api.nvim_buf_get_commands(v.buf, {})
   for _, name in ipairs(buf_only) do
     assert_true(chat_cmds[name] ~= nil, "missing buffer-local command in chat buffer: " .. name)
+  end
+  for _, name in ipairs(removed) do
+    assert_true(chat_cmds[name] == nil, name .. " should be removed from chat buffer")
   end
   vim.api.nvim_buf_delete(v.buf, { force = true })
 end)
@@ -589,21 +677,15 @@ run_test("agy list_models parses TSV and space-separated models and preserves li
     end, 5000, "agy list_models fail")
     assert_true(fail_err.message:find("models fetch error", 1, true) ~= nil, "list_models error should include stderr")
 
-    -- Verify init event preserves discovered model list and exact model ID
-    local emitted = nil
+    -- Verify cached models are preserved when session/new returns no models
     local d = agy_driver.new({
       cmd = { fake_agy },
       cwd = root,
       provider_cfg = { mode = "auto", model = "gemini-helium-medium" },
-      on_event = function(ev)
-        if ev.type == "config" and ev.models then
-          emitted = ev.models
-        end
-      end,
     })
-    d:_on_line(vim.json.encode({ event = "init", model = "gemini-helium-medium" }))
-    assert_true(emitted ~= nil and emitted.currentModelId == "gemini-helium-medium", "init should emit current model")
-    assert_true(#emitted.availableModels >= 3, "init must preserve cached availableModels instead of overwriting with 1 item")
+    local built = d:_build_models()
+    assert_true(built ~= nil and built.currentModelId == "gemini-helium-medium", "build_models should preserve selected model")
+    assert_true(#built.availableModels >= 3, "build_models must preserve cached availableModels instead of overwriting with 1 item")
   end)
 
   vim.fn.delete(tmp_dir, "rf")
@@ -1289,215 +1371,41 @@ run_test("resumed codex, claude, and agy sessions enforce history lock and bound
   end
 end)
 
-run_test("agy list_sessions invokes conversations list, parses rows newest-first, and surfaces errors", function()
+run_test("agy list_sessions calls ACP session/list and sorts newest-first", function()
   local agy_driver = drivers.get("agy")
-  local tmp_dir = vim.fn.tempname()
-  vim.fn.mkdir(tmp_dir, "p")
-  local ok_run, err_run = pcall(function()
-    local fake_agy = tmp_dir .. "/fake-agy"
-    vim.fn.writefile({
-      "#!/usr/bin/env python3",
-      "import os, sys",
-      "assert sys.argv[1:] == ['conversations', 'list', '--sort', 'age', '--limit', '0'], f'unexpected args: {sys.argv[1:]}'",
-      "mode = os.environ.get('FAKE_AGY_MODE', 'list')",
-      "if mode == 'empty':",
-      "    print('No saved conversations found.')",
-      "elif mode == 'fail':",
-      "    sys.stderr.write('boom list error\\n')",
-      "    sys.exit(2)",
-      "else:",
-      "    print('Saved conversations: 3 (total 4.0 MB)')",
-      "    print('')",
-      "    print('ID                                    SIZE      MODIFIED          STATUS  TITLE')",
-      "    print('eb661e45-a42e-49af-9fd6-bc8583707f4a  2.2 MB    2026-12-17 08:12  idle    Older Conversation')",
-      "    print('02b13f37-a6e0-46c1-abb3-adf9f6cca733  2.6 MB    2026-12-19 19:59  running Newest Conversation')",
-      "    print('b07ff317-2425-424e-ae9b-910912890447  480.0 KB  2026-12-18 20:41  idle    ')",
-      "    print('')",
-      "    print('Showing 3 of 3 conversations (use --limit 0 to show all).')",
-    }, fake_agy)
-    vim.fn.setfperm(fake_agy, "rwxr-xr-x")
-
-    -- List mode
-    local list_err, list_items
-    agy_driver.list_sessions({ cmd = { fake_agy }, env = { FAKE_AGY_MODE = "list" } }, root, function(e, s)
-      list_err = e or false
-      list_items = s
-    end)
-    wait_for(function()
-      return list_err ~= nil
-    end, 5000, "agy list_sessions list mode")
-    assert_true(list_err == false, "unexpected agy list_sessions error: " .. tostring(list_err))
-    assert_true(#list_items == 3, "expected 3 agy sessions, got " .. tostring(#list_items))
-    assert_true(list_items[1].session_id == "02b13f37-a6e0-46c1-abb3-adf9f6cca733", "newest session should sort first")
-    assert_true(list_items[1].title == "Newest Conversation", "newest title mismatch: " .. tostring(list_items[1].title))
-    assert_true(list_items[1].updated_at == "2026-12-19 19:59", "newest updated_at mismatch")
-    assert_true(list_items[1].cwd == root, "cwd mismatch")
-    assert_true(list_items[2].session_id == "b07ff317-2425-424e-ae9b-910912890447", "second session id mismatch")
-    assert_true(list_items[2].title == "b07ff317-2425-424e-ae9b-910912890447", "empty title should fall back to id")
-    assert_true(list_items[3].session_id == "eb661e45-a42e-49af-9fd6-bc8583707f4a", "oldest session should sort last")
-
-    -- Empty mode
-    local empty_err, empty_items
-    agy_driver.list_sessions({ cmd = { fake_agy }, env = { FAKE_AGY_MODE = "empty" } }, root, function(e, s)
-      empty_err = e or false
-      empty_items = s
-    end)
-    wait_for(function()
-      return empty_err ~= nil
-    end, 5000, "agy list_sessions empty mode")
-    assert_true(empty_err == false and #empty_items == 0, "empty output should return 0 sessions")
-
-    -- Error mode
-    local fail_err
-    agy_driver.list_sessions({ cmd = { fake_agy }, env = { FAKE_AGY_MODE = "fail" } }, root, function(e)
-      fail_err = e
-    end)
-    wait_for(function()
-      return fail_err ~= nil
-    end, 5000, "agy list_sessions fail mode")
-    assert_true(fail_err.message:find("boom list error", 1, true) ~= nil, "error should include stderr: " .. tostring(fail_err.message))
+  local list_err, list_items
+  agy_driver.list_sessions({ cmd = { "python3", "-u", root .. "/tests/mock_cli_servers.py", "agy" } }, root, function(e, s)
+    list_err = e or false
+    list_items = s
   end)
-
-  vim.fn.delete(tmp_dir, "rf")
-  if not ok_run then
-    error(err_run, 0)
-  end
+  wait_for(function()
+    return list_err ~= nil
+  end, 5000, "agy list_sessions acp")
+  assert_true(list_err == false, "unexpected agy list_sessions error: " .. tostring(list_err))
+  assert_true(#list_items == 2, "expected 2 agy sessions, got " .. tostring(#list_items))
+  assert_true(list_items[1].session_id == "agy-new", "newest session should sort first")
+  assert_true(list_items[1].title == "Newest", "newest title mismatch")
+  assert_true(list_items[1].updated_at == "2026-12-19 19:59", "newest updated_at mismatch")
+  assert_true(list_items[2].session_id == "agy-old", "oldest session should sort last")
 end)
 
-run_test("agy resume replays local transcript history and locks it", function()
-  local tmp_home = vim.fn.tempname()
-  local orig_home = vim.env.HOME
-  local logs_full = tmp_home .. "/.gemini/antigravity-cli/brain/agy-replay-1/.system_generated/logs"
-  local logs_compact = tmp_home .. "/.gemini/antigravity-cli/brain/agy-replay-compact/.system_generated/logs"
-  vim.fn.mkdir(logs_full, "p")
-  vim.fn.mkdir(logs_compact, "p")
+run_test("agy resume uses ACP session/load and replays history locked", function()
+  local v = bc.open({ provider = "mock_agy", cwd = root, load_session_id = "agy-replay-1" })
+  wait_for(function()
+    return v.session.state == "idle" and v.session.session_id == "agy-replay-1"
+  end, 5000, "agy replay ready")
 
-  vim.fn.writefile({
-    vim.json.encode({
-      step_index = 0,
-      source = "USER_EXPLICIT",
-      type = "USER_INPUT",
-      status = "DONE",
-      content = "<USER_REQUEST>\nCheck the README\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>",
-    }),
-    vim.json.encode({
-      step_index = 1,
-      source = "MODEL",
-      type = "PLANNER_RESPONSE",
-      status = "DONE",
-      thinking = "Need to inspect README\nand run a quick command.",
-      tool_calls = {
-        { name = "read_file", args = { Path = '"/tmp/README.md"' } },
-        { name = "run_command", args = { CommandLine = '"false"', WaitMsBeforeAsync = "5000" } },
-      },
-    }),
-    vim.json.encode({
-      step_index = 2,
-      source = "MODEL",
-      type = "GENERIC",
-      status = "DONE",
-      exit_code = 0,
-      content = "README body line",
-    }),
-    vim.json.encode({
-      step_index = 3,
-      source = "MODEL",
-      type = "GENERIC",
-      status = "DONE",
-      exit_code = 1,
-      content = "command failed output",
-    }),
-    vim.json.encode({
-      step_index = 4,
-      source = "MODEL",
-      type = "PLANNER_RESPONSE",
-      status = "DONE",
-      content = "All done reviewing README.",
-    }),
-  }, logs_full .. "/transcript_full.jsonl")
+  local text = buf_text(v.buf)
+  assert_true(text:find("Old agy prompt", 1, true) ~= nil, "replayed user message missing")
+  assert_true(text:find("Old agy answer", 1, true) ~= nil, "replayed assistant reply missing")
 
-  vim.fn.writefile({
-    vim.json.encode({
-      step_index = 0,
-      source = "USER_EXPLICIT",
-      type = "USER_INPUT",
-      status = "DONE",
-      content = "<USER_REQUEST>\nFallback question\n</USER_REQUEST>",
-    }),
-    vim.json.encode({
-      step_index = 1,
-      source = "MODEL",
-      type = "PLANNER_RESPONSE",
-      status = "DONE",
-      content = "Fallback answer",
-    }),
-  }, logs_compact .. "/transcript.jsonl")
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = v.buf })
+  assert_true(vim.bo[v.buf].modifiable == false, "replayed history should be locked")
+  v:focus_prompt(false)
+  assert_true(vim.bo[v.buf].modifiable == true, "prompt should remain editable")
 
-  vim.env.HOME = tmp_home
-  local views = {}
-  local ok_run, err_run = pcall(function()
-    local v1 = bc.open({ provider = "mock_agy", cwd = root, load_session_id = "agy-replay-1" })
-    views[#views + 1] = v1
-    wait_for(function()
-      return v1.session.state == "idle" and v1.session.session_id == "agy-replay-1"
-    end, 5000, "agy replay ready")
-
-    local text = buf_text(v1.buf)
-    assert_true(text:find("Check the README", 1, true) ~= nil, "replayed user message missing")
-    assert_true(text:find("<USER_REQUEST>", 1, true) == nil, "USER_REQUEST tag should be stripped")
-    assert_true(text:find("ADDITIONAL_METADATA", 1, true) == nil, "ADDITIONAL_METADATA should be stripped")
-    assert_true(text:find("▸ Thought %(2 lines%)") ~= nil, "replayed thought missing")
-    assert_true(text:find("▸ %[completed%] read_file /tmp/README%.md") ~= nil, "replayed read_file tool call missing")
-    assert_true(text:find("▸ %[failed%] run_command: false") ~= nil, "replayed failed run_command status mismatch")
-    assert_true(text:find("All done reviewing README.", 1, true) ~= nil, "replayed assistant reply missing")
-
-    -- Expand replayed tool call and confirm decoded args & output
-    for _, b in ipairs(v1.session.blocks) do
-      if b.kind == "tool_call" and b.title == "read_file /tmp/README.md" then
-        v1.session:toggle_block(b.id)
-      end
-    end
-    local expanded = buf_text(v1.buf)
-    assert_true(expanded:find('"Path":"/tmp/README.md"', 1, true) ~= nil, "replayed tool args should be decoded:\n" .. expanded)
-    assert_true(expanded:find("README body line", 1, true) ~= nil, "replayed tool output missing")
-
-    -- Replayed history must be locked while prompt remains editable
-    vim.api.nvim_win_set_cursor(0, { 1, 0 })
-    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = v1.buf })
-    assert_true(vim.bo[v1.buf].modifiable == false, "replayed history should be locked")
-    v1:focus_prompt(false)
-    assert_true(vim.bo[v1.buf].modifiable == true, "prompt should remain editable")
-
-    -- Fallback to transcript.jsonl when transcript_full.jsonl is absent
-    local v2 = bc.open({ provider = "mock_agy", cwd = root, load_session_id = "agy-replay-compact" })
-    views[#views + 1] = v2
-    wait_for(function()
-      return v2.session.state == "idle"
-    end, 5000, "agy fallback replay ready")
-    local t2 = buf_text(v2.buf)
-    assert_true(t2:find("Fallback question", 1, true) ~= nil and t2:find("Fallback answer", 1, true) ~= nil, "compact transcript fallback failed")
-
-    -- Missing local transcript emits info notice rather than error
-    local v3 = bc.open({ provider = "mock_agy", cwd = root, load_session_id = "agy-no-transcript" })
-    views[#views + 1] = v3
-    wait_for(function()
-      return v3.session.state == "idle"
-    end, 5000, "agy missing transcript ready")
-    local t3 = buf_text(v3.buf)
-    assert_true(t3:find("No local transcript found", 1, true) ~= nil, "missing transcript should emit info notice")
-    assert_true(t3:find("Error:", 1, true) == nil, "missing transcript must not emit Error notice")
-  end)
-
-  vim.env.HOME = orig_home
-  for _, v in ipairs(views) do
-    if v and vim.api.nvim_buf_is_valid(v.buf) then
-      vim.api.nvim_buf_delete(v.buf, { force = true })
-    end
-  end
-  vim.fn.delete(tmp_home, "rf")
-  if not ok_run then
-    error(err_run, 0)
-  end
+  vim.api.nvim_buf_delete(v.buf, { force = true })
 end)
 
 run_test("model_label omits effort, select_config avoids nil, and last selected model persists", function()
@@ -1578,10 +1486,15 @@ run_test("model_label omits effort, select_config avoids nil, and last selected 
         { modelId = "gemini-4-neon-high", name = "Gemini Neon (High)" },
       },
     }
+    for _, opt in ipairs(v.session.config_options or {}) do
+      if opt.id == "model" then
+        opt.currentValue = nil
+      end
+    end
     v:select_config()
     vim.api.nvim_buf_delete(v.buf, { force = true })
     assert_true(formatted == "Model = default", "expected 'Model = default', got: " .. tostring(formatted))
-    assert_true(#agy_ids == 2 and agy_ids[1] == "mode" and agy_ids[2] == "model", "expected agy config options to be mode and model only, got: " .. table.concat(agy_ids, ", "))
+    assert_true(#agy_ids == 3 and vim.tbl_contains(agy_ids, "mode") and vim.tbl_contains(agy_ids, "model") and vim.tbl_contains(agy_ids, "thought_level"), "expected agy ACP config options to include mode, model, and thought_level, got: " .. table.concat(agy_ids, ", "))
   end)
 
   vim.ui.select = orig_select
@@ -1663,18 +1576,25 @@ run_test("builtin CLI commands are completed and /model /effort trigger BufferCh
     v_agy:append_prompt_text("/effort")
     v_agy:submit()
     assert_true(#calls == 2, "expected /effort on agy to open vim.ui.select")
-    assert_true(calls[2].prompt:find("^Model ") ~= nil, "expected /effort on agy to fall back to Model picker, got: " .. tostring(calls[2].prompt))
+    assert_true(calls[2].prompt:find("^Thinking Level ") ~= nil or calls[2].prompt:find("^Effort ") ~= nil, "expected Thinking Level / Effort picker on agy ACP, got: " .. tostring(calls[2].prompt))
     assert_true(#v_agy.session.blocks == block_count_before, "/effort must not send a prompt block")
 
     -- On agy, /model <exact-value> applies directly without opening picker
     local applied_model = nil
     local orig_apply_model = v_agy.session.apply_model
+    local orig_apply_opt = v_agy.session.apply_config_option
     v_agy.session.apply_model = function(_, model_id)
       applied_model = model_id
+    end
+    v_agy.session.apply_config_option = function(_, cid, val)
+      if cid == "model" then
+        applied_model = val
+      end
     end
     v_agy:append_prompt_text("/model gemini-helium-medium")
     v_agy:submit()
     v_agy.session.apply_model = orig_apply_model
+    v_agy.session.apply_config_option = orig_apply_opt
     assert_true(#calls == 2, "/model <exact-value> should apply directly without picker")
     assert_true(applied_model == "gemini-helium-medium", "expected direct apply of gemini-helium-medium, got " .. tostring(applied_model))
 
@@ -1833,7 +1753,7 @@ run_test("BufferChatResume in non-chat buffer selects provider then session and 
   end
 end)
 
-run_test("agy live step_update captures thought variants and failed tool calls", function()
+run_test("agy acp notifications handle thoughts, tools, plan, commands, and usage", function()
   local agy_driver = drivers.get("agy")
   local events = {}
   local d = agy_driver.new({
@@ -1845,134 +1765,69 @@ run_test("agy live step_update captures thought variants and failed tool calls",
     end,
   })
 
-  -- 1. Full thinking field without thinking_delta
-  d:_on_line(vim.json.encode({
-    event = "step_update",
-    step_update = {
-      step_index = 1,
-      state = "DONE",
-      step_type = "planner_response",
-      thinking = "Inspecting workspace first.\n",
+  d:_on_notification("session/update", {
+    update = { sessionUpdate = "agent_thought_chunk", content = { type = "text", text = "Thinking first." } },
+  })
+  d:_on_notification("session/update", {
+    update = {
+      sessionUpdate = "tool_call",
+      toolCallId = "tc-1",
+      title = "run_command: ls",
+      kind = "execute",
+      status = "in_progress",
+      _meta = { parentToolCallId = "tc-parent" },
     },
-  }))
+  })
+  d:_on_notification("session/update", {
+    update = {
+      sessionUpdate = "tool_call_update",
+      toolCallId = "tc-1",
+      status = "failed",
+      rawOutput = "No such file",
+    },
+  })
+  d:_on_notification("session/update", {
+    update = {
+      sessionUpdate = "plan",
+      entries = { { content = "Step A", status = "completed" } },
+    },
+  })
+  d:_on_notification("session/update", {
+    update = {
+      sessionUpdate = "available_commands_update",
+      availableCommands = { { name = "review", description = "Review changes" } },
+    },
+  })
+  d:_on_notification("session/update", {
+    update = {
+      sessionUpdate = "usage_update",
+      used = 150,
+      size = 200000,
+      cost = { amount = 0.015, currency = "USD" },
+    },
+  })
 
-  -- 2. Streamed thinking_delta followed by full thinking on the same step (must not duplicate)
-  d:_on_line(vim.json.encode({
-    event = "step_update",
-    step_update = {
-      step_index = 2,
-      state = "ACTIVE",
-      step_type = "planner_response",
-      thinking_delta = "Streamed thought",
-    },
-  }))
-  d:_on_line(vim.json.encode({
-    event = "step_update",
-    step_update = {
-      step_index = 2,
-      state = "DONE",
-      step_type = "planner_response",
-      thinking = "Streamed thought",
-    },
-  }))
-
-  -- 3. Thought step_type using text_delta (must route to thought_delta, not assistant_delta)
-  d:_on_line(vim.json.encode({
-    event = "step_update",
-    step_update = {
-      step_index = 3,
-      state = "ACTIVE",
-      step_type = "thought",
-      text_delta = "Step-typed thought",
-    },
-  }))
-
-  -- 4. Failed tool call via tool_info.exit_code (state=DONE)
-  d:_on_line(vim.json.encode({
-    event = "step_update",
-    step_update = {
-      step_index = 4,
-      state = "DONE",
-      step_type = "run_command",
-      tool_info = {
-        name = "run_command",
-        parameters = { CommandLine = "ls /missing" },
-        exit_code = 1,
-        output = "No such file",
-      },
-    },
-  }))
-
-  -- 5. Failed tool call via lowercase status="error" without tool_name on second update (preserve title)
-  d:_on_line(vim.json.encode({
-    event = "step_update",
-    step_update = {
-      step_index = 5,
-      state = "ACTIVE",
-      tool_info = {
-        name = "read_file",
-        parameters = { Path = root .. "/missing.lua" },
-      },
-    },
-  }))
-  d:_on_line(vim.json.encode({
-    event = "step_update",
-    step_update = {
-      step_index = 5,
-      status = "error",
-      error = "file not found",
-    },
-  }))
-
-  -- 6. Empty string error must NOT mark tool call as failed
-  d:_on_line(vim.json.encode({
-    event = "step_update",
-    step_update = {
-      step_index = 6,
-      state = "DONE",
-      tool_info = {
-        name = "read_file",
-        parameters = { Path = root .. "/README.md" },
-        error = "",
-        output = "ok",
-      },
-    },
-  }))
-
-  local thoughts = {}
-  local assistants = {}
-  local tools = {}
-  for _, ev in ipairs(events) do
-    if ev.type == "thought_delta" then
-      thoughts[#thoughts + 1] = ev.text
-    elseif ev.type == "assistant_delta" then
-      assistants[#assistants + 1] = ev.text
-    elseif ev.type == "tool_call" then
-      tools[#tools + 1] = ev
+  local found_thought, found_tool_start, found_tool_fail, found_plan, found_cmds, found_usage = false, false, false, false, false, false
+  for _, e in ipairs(events) do
+    if e.type == "thought_delta" and e.text == "Thinking first." then
+      found_thought = true
+    elseif e.type == "tool_call" and e.id == "tc-1" and e.status == "in_progress" and e.parent_id == "tc-parent" then
+      found_tool_start = true
+    elseif e.type == "tool_call" and e.id == "tc-1" and e.status == "failed" and e.raw_output == "No such file" then
+      found_tool_fail = true
+    elseif e.type == "plan" and e.entries[1].status == "completed" then
+      found_plan = true
+    elseif e.type == "commands" and e.commands[1].name == "review" then
+      found_cmds = true
+    elseif e.type == "usage" and e.used == 150 and e.size == 200000 and e.cost == 0.015 then
+      found_usage = true
     end
   end
-
-  assert_true(#thoughts == 3, "expected 3 thought events without duplication, got " .. tostring(#thoughts))
-  assert_true(thoughts[1] == "Inspecting workspace first.", "full thinking mismatch: " .. tostring(thoughts[1]))
-  assert_true(thoughts[2] == "Streamed thought", "streamed thought mismatch: " .. tostring(thoughts[2]))
-  assert_true(thoughts[3] == "Step-typed thought", "step_type=thought mismatch: " .. tostring(thoughts[3]))
-  assert_true(#assistants == 0, "thought step_type must not leak into assistant_delta")
-
-  local by_id = {}
-  for _, t in ipairs(tools) do
-    by_id[t.id] = by_id[t.id] or {}
-    for k, v in pairs(t) do
-      if v ~= nil then
-        by_id[t.id][k] = v
-      end
-    end
-  end
-  assert_true(by_id.step_4 and by_id.step_4.status == "failed", "exit_code=1 tool call should be marked failed")
-  assert_true(by_id.step_4.raw_output == "No such file", "exit_code=1 output should be preserved")
-  assert_true(by_id.step_5 and by_id.step_5.status == "failed", "lowercase status=error should mark failed")
-  assert_true(by_id.step_5.title == "read_file missing.lua", "title should be preserved on follow-up update, got: " .. tostring(by_id.step_5.title))
-  assert_true(by_id.step_5.raw_output == "file not found", "error output should be preserved")
-  assert_true(by_id.step_6 and by_id.step_6.status == "completed", "empty error string must not mark tool call failed")
+  assert_true(found_thought, "agy ACP thought missing")
+  assert_true(found_tool_start and found_tool_fail, "agy ACP tool_call lifecycle missing")
+  assert_true(found_plan, "agy ACP plan missing")
+  assert_true(found_cmds, "agy ACP commands missing")
+  assert_true(found_usage, "agy ACP usage missing")
 end)
 
 run_test("render highlights shell commands and file paths accurately", function()
@@ -2058,6 +1913,1231 @@ run_test("BufferChatResume does not hijack nofile/plugin buffers like snacks_das
   if vim.api.nvim_buf_is_valid(dash_buf) then
     vim.api.nvim_buf_delete(dash_buf, { force = true })
   end
+end)
+
+run_test("toggling tool block keeps cursor in place even when transcript bottom is visible", function()
+  local v = bc.open({ provider = "mock_codex", cwd = root })
+  assert_true(v ~= nil, "view should open")
+
+  wait_for(function()
+    return v.session.state == "idle" and v.session.session_id == "codex-thread-1"
+  end, 5000, "codex session ready")
+
+  v:append_prompt_text("Hello codex")
+  v:submit()
+  wait_for(function()
+    return v.session.state == "idle" and buf_text(v.buf):find("Done!", 1, true) ~= nil
+  end, 5000, "codex turn finished")
+
+  -- Find the collapsed command tool_call range
+  local cmd_range = nil
+  for _, r in ipairs(v._ranges) do
+    local line = vim.api.nvim_buf_get_lines(v.buf, r.start_row, r.start_row + 1, false)[1] or ""
+    if r.collapsible and line:find("ls %-la") then
+      cmd_range = r
+      break
+    end
+  end
+  assert_true(cmd_range ~= nil, "expected collapsible ls -la tool block range")
+
+  local hdr_row1 = cmd_range.start_row + 1
+  local target_col = 4
+  vim.api.nvim_win_set_cursor(0, { hdr_row1, target_col })
+
+  -- Verify precondition: bottom of transcript is visible (at_bottom = true)
+  local win = vim.api.nvim_get_current_win()
+  pcall(vim.api.nvim_win_set_height, win, 40)
+  vim.cmd("redraw")
+  local sep_row = v:_get_sep_row()
+  local last_vis = vim.fn.line("w$", win) - 1
+  assert_true(last_vis >= math.max(0, sep_row - 2), string.format("expected transcript bottom to be visible (last_vis=%d, sep_row=%d)", last_vis, sep_row))
+
+  -- Expand the tool block
+  assert_true(v:toggle_block_at_cursor() == true, "expand should succeed")
+  local after_expand = vim.api.nvim_win_get_cursor(0)
+  assert_true(
+    after_expand[1] == hdr_row1 and after_expand[2] == target_col,
+    string.format("cursor moved on expand: expected {%d, %d}, got {%d, %d}", hdr_row1, target_col, after_expand[1], after_expand[2])
+  )
+  local expand_line = vim.api.nvim_buf_get_lines(v.buf, after_expand[1] - 1, after_expand[1], false)[1] or ""
+  assert_true(expand_line:find("▾ %[completed%] ls %-la") ~= nil, "cursor should remain on expanded header line: " .. expand_line)
+
+  -- Collapse the tool block from its header line
+  assert_true(v:toggle_block_at_cursor() == true, "collapse should succeed")
+  local after_collapse = vim.api.nvim_win_get_cursor(0)
+  assert_true(
+    after_collapse[1] == hdr_row1 and after_collapse[2] == target_col,
+    string.format("cursor moved on collapse: expected {%d, %d}, got {%d, %d}", hdr_row1, target_col, after_collapse[1], after_collapse[2])
+  )
+
+  vim.api.nvim_buf_delete(v.buf, { force = true })
+end)
+
+run_test("agent output fixes: diff, fences, ANSI, UTF-8, pretty_json, raw_output, thinking", function()
+  -- ANSI stripping
+  assert_true(util.strip_ansi("\27[32mOK\27[0m done") == "OK done", "strip_ansi should remove CSI colors")
+
+  -- UTF-8 safe truncation + omitted line count
+  local cn = "你好世界测试文本一二三四"
+  local cut, was_cut = util.truncate_chars(cn, 4)
+  assert_true(was_cut and cut == "你好世界", "truncate_chars should cut cleanly on UTF-8 boundary: " .. tostring(cut))
+  local tlines, ttrunc, omitted = util.truncate_text("l1\nl2\nl3\nl4\nl5", 2, 100)
+  assert_true(ttrunc and #tlines == 2 and omitted == 3, "truncate_text should report omitted lines")
+
+  -- Pretty JSON
+  local pj = util.pretty_json({ b = 1, a = { 2, 3 }, e = vim.empty_dict() })
+  assert_true(pj:find("\n", 1, true) ~= nil, "pretty_json should be multiline")
+  assert_true(pj:find('"a": [', 1, true) ~= nil and pj:find('"e": {}', 1, true) ~= nil, "pretty_json should preserve arrays and empty dicts:\n" .. pj)
+
+  -- Dynamic fence, raw unified diff, raw_output alongside diff, exit_code, Thinking...
+  local fake_session = {
+    provider_name = "test",
+    state = "thinking",
+    blocks = {
+      {
+        id = "u1",
+        kind = "user",
+        text = "run edit",
+      },
+    },
+  }
+  local think_lines = render.build_transcript(fake_session)
+  local think_text = table.concat(think_lines, "\n")
+  assert_true(think_text:find("Thinking...", 1, true) ~= nil, "should show Thinking... placeholder before first assistant output")
+
+  fake_session.state = "idle"
+  fake_session.blocks[#fake_session.blocks + 1] = {
+    id = "t1",
+    kind = "tool_call",
+    tool_call_id = "t1",
+    title = "File changes",
+    tool_kind = "edit",
+    status = "failed",
+    exit_code = 1,
+    expanded = true,
+    content = {
+      {
+        type = "diff",
+        path = "a.lua",
+        diff = "--- a.lua\n+++ a.lua\n@@ -1 +1 @@\n-old\n+new",
+      },
+    },
+    raw_output = "\27[31merror:\27[0m patch failed\n```lua\nlocal x = 1\n```",
+  }
+  fake_session.blocks[#fake_session.blocks + 1] = {
+    id = "t2",
+    kind = "tool_call",
+    tool_call_id = "t2",
+    title = "run_command: ls",
+    tool_kind = "execute",
+    status = "failed",
+    exit_code = 2,
+    expanded = false,
+    raw_output = "line1\nline2\nline3",
+  }
+
+  local lines = render.build_transcript(fake_session)
+  local txt = table.concat(lines, "\n")
+  assert_true(txt:find("+new", 1, true) ~= nil and txt:find("+ +new", 1, true) == nil, "raw unified diff must not be double-prefixed:\n" .. txt)
+  assert_true(txt:find("error: patch failed", 1, true) ~= nil, "raw_output must render even when diff content is present:\n" .. txt)
+  assert_true(txt:find("\27[31m", 1, true) == nil, "ANSI escapes must be stripped from tool output")
+  assert_true(txt:find("````text", 1, true) ~= nil, "nested triple backticks should use 4-backtick outer fence:\n" .. txt)
+  assert_true(txt:find("▸ [failed] run_command: ls (exit 2, 3 lines)", 1, true) ~= nil, "collapsed header should show exit code and line count:\n" .. txt)
+
+  local full = table.concat(render.build_tool_full_output(fake_session.blocks[2]), "\n")
+  assert_true(full:find("## Content", 1, true) ~= nil and full:find("## Output", 1, true) ~= nil, "build_tool_full_output should include full sections")
+end)
+
+run_test("render supports winbar cost, compaction divider, subagent prefix, question card, and media content", function()
+  local fake_session = {
+    provider_name = "mock_claude",
+    title = nil,
+    state = "permission",
+    usage = { used = 2000, size = 100000, cost = 0.0042 },
+    model_label = function() return "Sonnet" end,
+    mode_label = function() return "manual" end,
+    blocks = {
+      { id = "n1", kind = "notice", level = "info", tag = "compaction", text = "Context compacted (from 50.0k tokens)" },
+      { id = "a1", kind = "assistant", text = "Subagent output", parent_id = "task_1" },
+      {
+        id = "t1",
+        kind = "tool_call",
+        tool_call_id = "t1",
+        title = "read_file img",
+        status = "completed",
+        expanded = true,
+        content = {
+          { type = "content", content = { type = "image", media_type = "image/png" } },
+          { type = "content", content = { type = "resource", uri = "file:///tmp/a.txt" } },
+        },
+      },
+      {
+        id = "q1",
+        kind = "permission",
+        is_question = true,
+        perm_state = "pending",
+        tool_call = { title = "Pick mode" },
+        questions = {
+          {
+            id = "mode",
+            question = "Which approach?",
+            options = {
+              { label = "Fast", description = "Minimal changes", value = "fast" },
+              { label = "Full", value = "full" },
+            },
+          },
+        },
+      },
+    },
+  }
+  local wb = render.build_winbar(fake_session)
+  assert_true(wb:find("$0.0042", 1, true) ~= nil, "winbar should include formatted cost: " .. wb)
+  local txt = table.concat(render.build_transcript(fake_session), "\n")
+  assert_true(txt:find("─── Context compacted (from 50.0k tokens) ───", 1, true) ~= nil, "compaction divider missing:\n" .. txt)
+  assert_true(txt:find("  │ Subagent output", 1, true) ~= nil, "subagent prefix missing:\n" .. txt)
+  assert_true(txt:find("[image: image/png]", 1, true) ~= nil, "image placeholder missing:\n" .. txt)
+  assert_true(txt:find("[resource: file:///tmp/a.txt]", 1, true) ~= nil, "resource placeholder missing:\n" .. txt)
+  assert_true(txt:find("### Question", 1, true) ~= nil and txt:find("Which approach?", 1, true) ~= nil, "question card missing:\n" .. txt)
+end)
+
+run_test("codex driver handles exitCode, turn diff, compaction, mcp progress, collab item, and requestUserInput", function()
+  local events = {}
+  local drv = drivers.get("codex").new({
+    cwd = root,
+    provider_cfg = {},
+    on_event = function(ev)
+      events[#events + 1] = ev
+    end,
+  })
+  drv:_on_notification("turn/diff/updated", { turnId = "t1", diff = "--- a\n+++ a\n+hi" })
+  drv:_on_notification("thread/compacted", {})
+  drv:_on_notification("item/mcpToolCall/progress", { itemId = "mcp1", message = "50%" })
+  drv:_handle_item({ id = "cmd9", type = "commandExecution", command = "false", status = "failed", exitCode = 127 }, true, false)
+  drv:_handle_item({ id = "sub1", type = "collabAgentToolCall", tool = "spawn", prompt = "Check tests", status = "completed" }, true, false)
+  local replied = nil
+  drv:_on_server_request("item/tool/requestUserInput", {
+    questions = {
+      { id = "q1", question = "Continue?", options = { { label = "Yes" }, { label = "No" } } },
+    },
+  }, function(res)
+    replied = res
+  end)
+
+  local found_diff, found_compact, found_prog, found_exit, found_collab, found_q = false, false, false, false, false, nil
+  for _, e in ipairs(events) do
+    if e.type == "tool_call" and e.id == "turn_diff_t1" and e.content and e.content[1].diff:find("+hi", 1, true) then
+      found_diff = true
+    elseif e.type == "notice" and e.tag == "compaction" then
+      found_compact = true
+    elseif e.type == "tool_call" and e.id == "mcp1" and e.append_output == "50%\n" then
+      found_prog = true
+    elseif e.type == "tool_call" and e.id == "cmd9" and e.exit_code == 127 then
+      found_exit = true
+    elseif e.type == "tool_call" and e.id == "sub1" and e.title:find("Check tests", 1, true) then
+      found_collab = true
+    elseif e.type == "question" then
+      found_q = e
+    end
+  end
+  assert_true(found_diff, "codex turn/diff/updated not emitted")
+  assert_true(found_compact, "codex thread/compacted not emitted")
+  assert_true(found_prog, "codex mcp progress not emitted")
+  assert_true(found_exit, "codex commandExecution exit_code not emitted")
+  assert_true(found_collab, "codex collabAgentToolCall not emitted")
+  assert_true(found_q ~= nil, "codex requestUserInput not emitted")
+  found_q.respond({ answers = { q1 = "Yes" } })
+  assert_true(replied and replied.answers and replied.answers.q1 and replied.answers.q1.answers[1] == "Yes", "codex question respond format mismatch")
+end)
+
+run_test("claude driver handles system events, parent_tool_use_id, redacted_thinking, tool titles, and AskUserQuestion", function()
+  local events = {}
+  local sent = {}
+  local drv = drivers.get("claude").new({
+    cwd = root,
+    provider_cfg = {},
+    on_event = function(ev)
+      events[#events + 1] = ev
+    end,
+  })
+  drv._send_json = function(_, payload)
+    sent[#sent + 1] = payload
+    return true
+  end
+  drv:_on_line(vim.json.encode({ type = "system", subtype = "compact_boundary", compact_metadata = { pre_tokens = 42000 } }))
+  drv:_on_line(vim.json.encode({ type = "system", subtype = "task_started", description = "Run checks" }))
+  drv:_on_line(vim.json.encode({
+    type = "assistant",
+    parent_tool_use_id = "task_1",
+    message = {
+      content = {
+        { type = "redacted_thinking" },
+        { type = "text", text = "Nested answer" },
+        { type = "tool_use", id = "ws1", name = "WebSearch", input = { query = "neovim 0.13" } },
+      },
+    },
+  }))
+  drv:_on_line(vim.json.encode({
+    type = "assistant",
+    message = {
+      content = {
+        { type = "tool_use", id = "m1", name = "mcp__github__list_prs", input = {} },
+      },
+    },
+  }))
+  drv:_on_line(vim.json.encode({
+    type = "control_request",
+    request_id = "req_ask",
+    request = {
+      subtype = "can_use_tool",
+      tool_name = "AskUserQuestion",
+      input = {
+        questions = {
+          { question = "Color?", options = { { label = "Red" }, { label = "Blue" } } },
+        },
+      },
+    },
+  }))
+
+  local found_compact, found_task, found_redacted, found_parent_text, found_ws, found_mcp, found_q = false, false, false, false, false, false, nil
+  for _, e in ipairs(events) do
+    if e.type == "notice" and e.tag == "compaction" then
+      found_compact = true
+    elseif e.type == "notice" and e.text:find("Run checks", 1, true) then
+      found_task = true
+    elseif e.type == "thought_delta" and e.text == "[redacted thinking]" and e.parent_id == "task_1" then
+      found_redacted = true
+    elseif e.type == "assistant_delta" and e.text == "Nested answer" and e.parent_id == "task_1" then
+      found_parent_text = true
+    elseif e.type == "tool_call" and e.id == "ws1" and e.tool_kind == "read" and e.title:find("neovim 0.13", 1, true) then
+      found_ws = true
+    elseif e.type == "tool_call" and e.id == "m1" and e.title == "github.list_prs" then
+      found_mcp = true
+    elseif e.type == "question" then
+      found_q = e
+    end
+  end
+  assert_true(found_compact, "claude compact_boundary missing")
+  assert_true(found_task, "claude task_started missing")
+  assert_true(found_redacted, "claude redacted_thinking missing")
+  assert_true(found_parent_text, "claude parent_tool_use_id missing")
+  assert_true(found_ws, "claude WebSearch tool title/kind missing")
+  assert_true(found_mcp, "claude MCP tool title formatting missing")
+  assert_true(found_q ~= nil, "claude AskUserQuestion not emitted")
+  found_q.respond({ answers = { ["Color?"] = "Blue" } })
+  assert_true(#sent == 1 and sent[1].response.response.behavior == "allow", "claude question response mismatch")
+  assert_true(sent[1].response.response.updatedInput.answers["Color?"] == "Blue", "claude question answers missing")
+end)
+
+run_test("agy acp driver handles request_permission and request_user_input", function()
+  local events = {}
+  local replied = nil
+  local drv = drivers.get("agy").new({
+    cwd = root,
+    provider_cfg = {},
+    on_event = function(ev)
+      events[#events + 1] = ev
+    end,
+  })
+  drv:_on_request("session/request_permission", {
+    toolCall = { toolCallId = "tc-p", title = "run_command: rm -rf", kind = "execute" },
+    options = {
+      { optionId = "allow_once", name = "Allow once", kind = "allow_once" },
+      { optionId = "reject_once", name = "Reject", kind = "reject_once" },
+    },
+  }, function(res)
+    replied = res
+  end)
+  assert_true(#events == 1 and events[1].type == "permission", "expected permission event")
+  events[1].respond({ optionId = "allow_once" })
+  assert_true(replied and replied.outcome and replied.outcome.outcome == "selected" and replied.outcome.optionId == "allow_once", "permission response mismatch")
+
+  events = {}
+  replied = nil
+  drv:_on_request("session/request_user_input", {
+    title = "Choose option",
+    questions = {
+      {
+        id = "q1",
+        question = "Color?",
+        options = { { label = "Red", value = "red" }, { label = "Blue", value = "blue" } },
+      },
+    },
+  }, function(res)
+    replied = res
+  end)
+  assert_true(#events == 1 and events[1].type == "question", "expected question event")
+  events[1].respond({ answers = { q1 = "blue" } })
+  assert_true(replied and replied.answers and replied.answers.q1 == "blue", "question response mismatch")
+
+  -- elicitation/create form mode: ordering, oneOf/anyOf/Other, accept/cancel/decline, url rejection
+  events = {}
+  replied = nil
+  local err_replied = nil
+  drv:_on_request("elicitation/create", {
+    mode = "url",
+    url = "https://example.com/auth",
+  }, function(res, err)
+    replied = res
+    err_replied = err
+  end)
+  assert_true(err_replied ~= nil and err_replied.code == -32602, "url elicitation mode should return -32602")
+
+  events = {}
+  replied = nil
+  drv:_on_request("elicitation/create", {
+    mode = "form",
+    message = "Answer survey",
+    requestedSchema = {
+      type = "object",
+      properties = {
+        q2 = { type = "array", title = "Second", items = { anyOf = { { const = "a", title = "A" }, { const = "b", title = "B" } } } },
+        q1_other = { type = "string", title = "First other" },
+        q1 = { type = "string", title = "First", oneOf = { { const = "x", title = "X" }, { type = "string", title = "Other" } } },
+      },
+      required = { "q1", "q2" },
+    },
+  }, function(res)
+    replied = res
+  end)
+  assert_true(#events == 1 and events[1].type == "question" and events[1].is_elicitation == true, "expected elicitation question event")
+  assert_true(#events[1].questions == 3, "expected 3 schema questions")
+  assert_true(events[1].questions[1].id == "q1" and events[1].questions[1].is_other == true, "q1 should be first with is_other")
+  assert_true(events[1].questions[2].id == "q1_other" and events[1].questions[2].required == false, "q1_other should follow q1")
+  assert_true(events[1].questions[3].id == "q2" and events[1].questions[3].is_multi_select == true, "q2 should be multi-select")
+  events[1].respond({ answers = { q1 = "x", q2 = { "a", "b" } } })
+  assert_true(replied and replied.action == "accept" and replied.content.q1 == "x" and #replied.content.q2 == 2, "elicitation accept mismatch")
+
+  events = {}
+  replied = nil
+  drv:_on_request("elicitation/create", {
+    mode = "form",
+    message = "Confirm?",
+    requestedSchema = { type = "object", properties = {} },
+  }, function(res)
+    replied = res
+  end)
+  assert_true(#events == 1 and events[1].is_elicitation == true and #events[1].questions == 0, "empty schema elicitation should emit confirm question")
+  events[1].respond(nil)
+  assert_true(replied and replied.action == "cancel", "elicitation cancel mismatch")
+end)
+
+run_test("agy and codex reuse live driver for list_sessions without spawning a new process", function()
+  local spawn_log = vim.fn.tempname()
+  local cfg_mod = require("buffer-chat.config")
+  local orig_providers = vim.deepcopy(cfg_mod.options.providers)
+  local orig_select = vim.ui.select
+  cfg_mod.options.providers.mock_agy_counted = {
+    adapter = "agy",
+    cmd = { "python3", "-u", mock_cli, "agy" },
+    env = { MOCK_AGY_SPAWN_LOG = spawn_log },
+  }
+
+  local v_agy, v_codex
+  local ok_run, err_run = pcall(function()
+    v_agy = bc.open({ provider = "mock_agy_counted", cwd = root })
+    wait_for(function()
+      return v_agy.session.state == "idle"
+    end, 5000, "counted agy session ready")
+    assert_true(#vim.fn.readfile(spawn_log) == 1, "expected 1 agy spawn after open")
+
+    local picked_items = nil
+    vim.ui.select = function(items, _, on_choice)
+      picked_items = items
+      on_choice(nil)
+    end
+    vim.cmd("BufferChatResume")
+    wait_for(function()
+      return picked_items ~= nil
+    end, 5000, "live agy resume list")
+    assert_true(#picked_items == 2 and picked_items[1].session_id == "agy-new", "live agy list_sessions items mismatch")
+    assert_true(#vim.fn.readfile(spawn_log) == 1, "live agy list_sessions must reuse running ACP process without spawning")
+
+    -- Codex live driver list_sessions reuse
+    v_codex = bc.open({ provider = "mock_codex", cwd = root })
+    wait_for(function()
+      return v_codex.session.state == "idle"
+    end, 5000, "codex session ready")
+    local codex_items = nil
+    v_codex.session.driver:list_sessions(root, function(err, items)
+      assert_true(err == nil, "live codex list_sessions failed: " .. tostring(err))
+      codex_items = items
+    end)
+    wait_for(function()
+      return codex_items ~= nil
+    end, 5000, "live codex list_sessions")
+    assert_true(#codex_items == 1 and codex_items[1].session_id == "codex-saved-1", "live codex list_sessions mismatch")
+  end)
+
+  vim.ui.select = orig_select
+  cfg_mod.options.providers = orig_providers
+  if v_agy and vim.api.nvim_buf_is_valid(v_agy.buf) then
+    vim.api.nvim_buf_delete(v_agy.buf, { force = true })
+  end
+  if v_codex and vim.api.nvim_buf_is_valid(v_codex.buf) then
+    vim.api.nvim_buf_delete(v_codex.buf, { force = true })
+  end
+  os.remove(spawn_log)
+  if not ok_run then
+    error(err_run, 0)
+  end
+end)
+
+run_test("cold agy BufferChatResume reuses warm ACP client for session/load, discards on cancel, and deduplicates concurrent calls", function()
+  local spawn_log = vim.fn.tempname()
+  local cfg_mod = require("buffer-chat.config")
+  local orig_providers = vim.deepcopy(cfg_mod.options.providers)
+  local orig_select = vim.ui.select
+  local orig_input = vim.ui.input
+  cfg_mod.options.providers.mock_agy_warm = {
+    adapter = "agy",
+    cmd = { "python3", "-u", mock_cli, "agy" },
+    env = { MOCK_AGY_SPAWN_LOG = spawn_log, MOCK_AGY_LIST_DELAY_MS = "200" },
+  }
+
+  local target_buf = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_set_current_buf(target_buf)
+
+  local ok_run, err_run = pcall(function()
+    -- 1. Concurrent calls while cold list_sessions is in flight deduplicate to 1 spawn and 1 picker,
+    --    and selecting a session reuses the warm ACP client (still only 1 spawn total!)
+    local select_calls = 0
+    vim.ui.select = function(items, _, on_choice)
+      select_calls = select_calls + 1
+      on_choice(items[1])
+    end
+
+    vim.cmd("BufferChatResume mock_agy_warm")
+    vim.cmd("BufferChatResume mock_agy_warm")
+
+    local view_mod = require("buffer-chat.view")
+    wait_for(function()
+      local v = view_mod.get(target_buf)
+      return v ~= nil
+        and v.session.state == "idle"
+        and v.session.session_id == "agy-new"
+        and buf_text(target_buf):find("Old agy answer", 1, true) ~= nil
+    end, 5000, "cold agy resume with warm client reuse")
+
+    assert_true(select_calls == 1, "concurrent BufferChatResume should only open 1 picker, got " .. tostring(select_calls))
+    local spawns = vim.fn.readfile(spawn_log)
+    assert_true(#spawns == 1, "expected 1 total agy spawn across list_sessions + session/load, got " .. tostring(#spawns))
+
+    -- Reused warm client must still have elicitation.form capability from initialize
+    local v = view_mod.get(target_buf)
+    local step = 0
+    vim.ui.select = function(items, _, on_choice)
+      step = step + 1
+      if step == 1 then
+        on_choice(items[1]) -- style: concise
+      elseif step == 2 then
+        on_choice(items[1]) -- tasks: code
+      elseif step == 3 then
+        on_choice(items[#items]) -- tasks: Done
+      elseif step == 4 then
+        on_choice(items[1]) -- confirm: true
+      else
+        on_choice(nil)
+      end
+    end
+    vim.ui.input = function(_, on_confirm)
+      on_confirm("1")
+    end
+    v:clear_prompt()
+    v:append_prompt_text("TRIGGER_ELICITATION")
+    v:submit()
+    wait_for(function()
+      return v.session.state == "idle" and buf_text(target_buf):find("Elicitation:accept:", 1, true) ~= nil
+    end, 5000, "elicitation works on reused warm ACP client")
+
+    vim.api.nvim_buf_delete(target_buf, { force = true })
+
+    -- 2. Cancelling picker cleanly discards warm_client (process stops)
+    local warm_seen = nil
+    local agy_drv = drivers.get("agy")
+    local resolved = providers.resolve("mock_agy_warm", cfg_mod.options.providers.mock_agy_warm)
+    local done_cancel = false
+    agy_drv.list_sessions(resolved, root, function(err, items, meta)
+      assert_true(err == nil and #items == 2, "list_sessions keep_client failed")
+      warm_seen = meta and meta.warm_client
+      assert_true(warm_seen ~= nil and warm_seen:is_running(), "warm_client should be running before discard")
+      warm_seen:discard()
+      done_cancel = true
+    end, { keep_client = true })
+    wait_for(function()
+      return done_cancel
+    end, 5000, "warm_client discard test")
+    assert_true(not warm_seen:is_running(), "warm_client should stop immediately on discard")
+  end)
+
+  vim.ui.select = orig_select
+  vim.ui.input = orig_input
+  cfg_mod.options.providers = orig_providers
+  if vim.api.nvim_buf_is_valid(target_buf) then
+    vim.api.nvim_buf_delete(target_buf, { force = true })
+  end
+  os.remove(spawn_log)
+  if not ok_run then
+    error(err_run, 0)
+  end
+end)
+
+run_test("util.extract_command_prefix generalizes safe tools and keeps dangerous/complex commands exact", function()
+  local p, is_p = util.extract_command_prefix("pytest -q tests/run_tests.lua")
+  assert_true(p == "pytest" and is_p == true, "expected pytest prefix, got " .. tostring(p))
+
+  p, is_p = util.extract_command_prefix("git status -s")
+  assert_true(p == "git status" and is_p == true, "expected git status prefix, got " .. tostring(p))
+
+  p, is_p = util.extract_command_prefix("npm run test -- --watch")
+  assert_true(p == "npm run test" and is_p == true, "expected npm run test prefix, got " .. tostring(p))
+
+  p, is_p = util.extract_command_prefix("sudo pacman -Syu")
+  assert_true(p == "sudo pacman" and is_p == true, "expected sudo pacman prefix, got " .. tostring(p))
+
+  p, is_p = util.extract_command_prefix("rm -rf /tmp/foo")
+  assert_true(p == "rm -rf /tmp/foo" and is_p == false, "expected exact rm command, got " .. tostring(p))
+
+  p, is_p = util.extract_command_prefix("python3 script.py")
+  assert_true(p == "python3 script.py" and is_p == false, "expected exact python3 command, got " .. tostring(p))
+
+  p, is_p = util.extract_command_prefix("git status && git diff")
+  assert_true(p == "git status && git diff" and is_p == false, "expected exact chained command, got " .. tostring(p))
+
+  p, is_p = util.extract_command_prefix("echo $(whoami)")
+  assert_true(p == nil and is_p == false, "expected nil for command containing parentheses, got " .. tostring(p))
+end)
+
+run_test("agy acp driver synthesizes allow_always synced to settings.json and auto-approves session repeats", function()
+  local tmp_dir = vim.fn.tempname()
+  vim.fn.mkdir(tmp_dir, "p")
+  local settings_path = tmp_dir .. "/settings.json"
+  vim.fn.writefile({
+    vim.json.encode({
+      model = "Gemini Neon (High)",
+      trustedWorkspaces = { root },
+    }),
+  }, settings_path)
+
+  local ok_run, err_run = pcall(function()
+    local events = {}
+    local replied = nil
+    local drv = drivers.get("agy").new({
+      cwd = root,
+      provider_cfg = { settings_path = settings_path },
+      on_event = function(ev)
+        events[#events + 1] = ev
+      end,
+    })
+
+    -- Real agy acp sends only allow + deny
+    drv:_on_request("session/request_permission", {
+      toolCall = {
+        toolCallId = "tc-1",
+        name = "run_command",
+        kind = "execute",
+        title = "git status -s",
+        rawInput = { CommandLine = "git status -s" },
+      },
+      options = {
+        { optionId = "allow", name = "Allow", kind = "allow_once" },
+        { optionId = "deny", name = "Deny", kind = "reject_once" },
+      },
+    }, function(res)
+      replied = res
+    end)
+
+    assert_true(#events == 1 and events[1].type == "permission", "expected 1 permission event")
+    local opts = events[1].options
+    assert_true(#opts == 3, "expected 3 options including synthesized allow_always, got " .. tostring(#opts))
+    assert_true(opts[2].kind == "allow_always" and opts[2].name == "Always allow: command(git status)", "unexpected allow_always option: " .. tostring(opts[2].name))
+
+    events[1].respond(opts[2])
+    assert_true(
+      replied and replied.outcome and replied.outcome.outcome == "selected" and replied.outcome.optionId == "allow",
+      "synthetic allow_always must reply with server allow_once optionId"
+    )
+
+    local saved = vim.json.decode(table.concat(vim.fn.readfile(settings_path), "\n"))
+    assert_true(saved.model == "Gemini Neon (High)", "existing settings keys must be preserved")
+    assert_true(
+      type(saved.permissions) == "table" and type(saved.permissions.allow) == "table" and saved.permissions.allow[1] == "command(git status)",
+      "expected command(git status) persisted in agy settings.json"
+    )
+
+    -- Subsequent matching command in the same session auto-approves without prompting again
+    events = {}
+    replied = nil
+    drv:_on_request("session/request_permission", {
+      toolCall = {
+        toolCallId = "tc-2",
+        name = "run_command",
+        kind = "execute",
+        title = "git status --porcelain",
+        rawInput = { CommandLine = "git status --porcelain" },
+      },
+      options = {
+        { optionId = "allow", name = "Allow", kind = "allow_once" },
+        { optionId = "deny", name = "Deny", kind = "reject_once" },
+      },
+    }, function(res)
+      replied = res
+    end)
+    assert_true(#events == 0, "matching always-approved rule should auto-approve without re-prompting")
+    assert_true(replied and replied.outcome and replied.outcome.optionId == "allow", "auto-approve should reply allow")
+
+    -- Verify write_file, read_url, and mcp rule derivation
+    events = {}
+    drv:_on_request("session/request_permission", {
+      toolCall = {
+        toolCallId = "tc-w",
+        name = "write_file",
+        kind = "edit",
+        rawInput = { Path = "lua/foo.lua" },
+      },
+      options = {
+        { optionId = "allow", name = "Allow", kind = "allow_once" },
+        { optionId = "deny", name = "Deny", kind = "reject_once" },
+      },
+    }, function() end)
+    assert_true(events[1].options[2].name == ("Always allow: write_file(" .. root .. "/lua/foo.lua)"), "write_file rule mismatch: " .. tostring(events[1].options[2].name))
+
+    events = {}
+    drv:_on_request("session/request_permission", {
+      toolCall = {
+        toolCallId = "tc-u",
+        name = "read_url_content",
+        rawInput = { Url = "https://docs.github.com/en/rest" },
+      },
+      options = {
+        { optionId = "allow", name = "Allow", kind = "allow_once" },
+        { optionId = "deny", name = "Deny", kind = "reject_once" },
+      },
+    }, function() end)
+    assert_true(events[1].options[2].name == "Always allow: read_url(docs.github.com)", "read_url rule mismatch: " .. tostring(events[1].options[2].name))
+
+    events = {}
+    drv:_on_request("session/request_permission", {
+      toolCall = {
+        toolCallId = "tc-m",
+        name = "mcp__github__list_issues",
+        kind = "mcp",
+      },
+      options = {
+        { optionId = "allow", name = "Allow", kind = "allow_once" },
+        { optionId = "deny", name = "Deny", kind = "reject_once" },
+      },
+    }, function() end)
+    assert_true(events[1].options[2].name == "Always allow: mcp(github/list_issues)", "mcp rule mismatch: " .. tostring(events[1].options[2].name))
+
+    -- Native allow_always from ACP server is preserved without duplicating
+    events = {}
+    replied = nil
+    drv:_on_request("session/request_permission", {
+      toolCall = { toolCallId = "tc-native", name = "run_command", kind = "execute", rawInput = { CommandLine = "ls -la" } },
+      options = {
+        { optionId = "allow_once", name = "Allow once", kind = "allow_once" },
+        { optionId = "native_always", name = "Native always", kind = "allow_always" },
+        { optionId = "reject_once", name = "Reject", kind = "reject_once" },
+      },
+    }, function(res)
+      replied = res
+    end)
+    assert_true(#events[1].options == 3 and events[1].options[2].optionId == "native_always", "native allow_always should be preserved")
+    events[1].respond(events[1].options[2])
+    assert_true(replied and replied.outcome and replied.outcome.optionId == "native_always", "native allow_always optionId should be sent")
+  end)
+
+  vim.fn.delete(tmp_dir, "rf")
+  if not ok_run then
+    error(err_run, 0)
+  end
+end)
+
+run_test("claude driver always provides CLI-synced allow_always with or without permission_suggestions", function()
+  local events = {}
+  local sent = {}
+  local drv = drivers.get("claude").new({
+    cwd = root,
+    provider_cfg = {},
+    on_event = function(ev)
+      events[#events + 1] = ev
+    end,
+  })
+  drv._send_json = function(_, payload)
+    sent[#sent + 1] = payload
+    return true
+  end
+
+  -- 1. Without permission_suggestions: synthesizes localSettings addRules for Bash
+  drv:_on_line(vim.json.encode({
+    type = "control_request",
+    request_id = "req-bash",
+    request = {
+      subtype = "can_use_tool",
+      tool_name = "Bash",
+      tool_use_id = "tu-bash",
+      input = { command = "pytest -q" },
+    },
+  }))
+  assert_true(#events == 1 and events[1].type == "permission", "expected claude bash permission")
+  local always_opt = events[1].options[2]
+  assert_true(always_opt and always_opt.kind == "allow_always", "expected allow_always even without permission_suggestions")
+  assert_true(always_opt.name == "Always allow: Bash(pytest:*)", "unexpected claude bash label: " .. tostring(always_opt.name))
+  events[1].respond(always_opt)
+  local resp = sent[1] and sent[1].response and sent[1].response.response
+  assert_true(resp and resp.behavior == "allow" and type(resp.updatedPermissions) == "table", "expected updatedPermissions in claude response")
+  assert_true(
+    resp.updatedPermissions[1].type == "addRules"
+      and resp.updatedPermissions[1].destination == "localSettings"
+      and resp.updatedPermissions[1].rules[1].toolName == "Bash"
+      and resp.updatedPermissions[1].rules[1].ruleContent == "pytest:*",
+    "unexpected synthesized claude updatedPermissions"
+  )
+
+  -- 2. MCP tool without permission_suggestions omits ruleContent
+  events = {}
+  sent = {}
+  drv:_on_line(vim.json.encode({
+    type = "control_request",
+    request_id = "req-mcp",
+    request = {
+      subtype = "can_use_tool",
+      tool_name = "mcp__github__get_issue",
+      tool_use_id = "tu-mcp",
+      input = { number = 42 },
+    },
+  }))
+  events[1].respond(events[1].options[2])
+  local mcp_rule = sent[1].response.response.updatedPermissions[1].rules[1]
+  assert_true(mcp_rule.toolName == "mcp__github__get_issue" and mcp_rule.ruleContent == nil, "MCP allow rule should omit ruleContent")
+
+  -- 3. With permission_suggestions: preserves suggestions verbatim and formats label
+  events = {}
+  sent = {}
+  local raw_suggestions = {
+    {
+      type = "addRules",
+      behavior = "allow",
+      destination = "localSettings",
+      rules = { { toolName = "Bash", ruleContent = "git diff:*" } },
+    },
+  }
+  drv:_on_line(vim.json.encode({
+    type = "control_request",
+    request_id = "req-sugg",
+    request = {
+      subtype = "can_use_tool",
+      tool_name = "Bash",
+      tool_use_id = "tu-sugg",
+      input = { command = "git diff" },
+      permission_suggestions = raw_suggestions,
+    },
+  }))
+  assert_true(events[1].options[2].name == "Always allow: Bash(git diff:*)", "unexpected suggestion label: " .. tostring(events[1].options[2].name))
+  events[1].respond(events[1].options[2])
+  assert_true(vim.deep_equal(sent[1].response.response.updatedPermissions, raw_suggestions), "claude should send permission_suggestions verbatim")
+end)
+
+run_test("codex driver syncs proposedExecpolicyAmendment and proposedNetworkPolicyAmendments on allow_always", function()
+  local events = {}
+  local replied = nil
+  local drv = drivers.get("codex").new({
+    cwd = root,
+    provider_cfg = {},
+    on_event = function(ev)
+      events[#events + 1] = ev
+    end,
+  })
+
+  -- 1. With proposedExecpolicyAmendment
+  drv:_on_server_request("item/commandExecution/requestApproval", {
+    itemId = "cmd-1",
+    command = "pytest -q",
+    proposedExecpolicyAmendment = { "pytest" },
+  }, function(res)
+    replied = res
+  end)
+  assert_true(#events == 1 and events[1].type == "permission", "expected codex permission event")
+  local opts = events[1].options
+  assert_true(opts[2].kind == "allow_always" and opts[2].name == "Always allow: pytest", "expected execpolicy always option first")
+  assert_true(opts[3].kind == "allow_always" and opts[3].optionId == "acceptForSession", "expected acceptForSession also available")
+  events[1].respond(opts[2])
+  assert_true(
+    replied
+      and type(replied.decision) == "table"
+      and type(replied.decision.acceptWithExecpolicyAmendment) == "table"
+      and vim.deep_equal(replied.decision.acceptWithExecpolicyAmendment.execpolicy_amendment, { "pytest" }),
+    "expected acceptWithExecpolicyAmendment decision"
+  )
+
+  -- 2. With proposedNetworkPolicyAmendments
+  events = {}
+  replied = nil
+  drv:_on_server_request("item/commandExecution/requestApproval", {
+    itemId = "cmd-2",
+    command = "curl https://api.github.com",
+    proposedNetworkPolicyAmendments = {
+      { host = "api.github.com", action = "allow" },
+    },
+  }, function(res)
+    replied = res
+  end)
+  assert_true(events[1].options[2].kind == "allow_always" and events[1].options[2].name == "Always allow host: api.github.com", "expected network allow option")
+  events[1].respond(events[1].options[2])
+  assert_true(
+    replied
+      and type(replied.decision) == "table"
+      and type(replied.decision.applyNetworkPolicyAmendment) == "table"
+      and replied.decision.applyNetworkPolicyAmendment.network_policy_amendment.host == "api.github.com",
+    "expected applyNetworkPolicyAmendment decision"
+  )
+
+  -- 3. Without amendments: falls back to acceptForSession
+  events = {}
+  replied = nil
+  drv:_on_server_request("item/commandExecution/requestApproval", {
+    itemId = "cmd-3",
+    command = "ls",
+  }, function(res)
+    replied = res
+  end)
+  assert_true(events[1].options[2].kind == "allow_always" and events[1].options[2].optionId == "acceptForSession", "expected acceptForSession fallback")
+  events[1].respond(events[1].options[2])
+  assert_true(replied and replied.decision == "acceptForSession", "expected acceptForSession decision")
+
+  -- 4. bc.approve("allow_always") resolves pending permission via allow_always
+  local cfg_mod = require("buffer-chat.config")
+  local orig_auto_perm = cfg_mod.options.auto_prompt_permissions
+  cfg_mod.options.auto_prompt_permissions = false
+  local v = bc.open({ provider = "mock_codex", cwd = root })
+  wait_for(function()
+    return v.session.state == "idle"
+  end, 5000, "codex ready for allow_always")
+  v:append_prompt_text("TRIGGER_PERM")
+  v:submit()
+  wait_for(function()
+    return v.session.state == "permission" and #v.session.pending_permissions == 1
+  end, 5000, "codex perm pending for allow_always")
+  bc.approve("allow_always")
+  wait_for(function()
+    return v.session.state == "idle" and buf_text(v.buf):find("Approved via acceptForSession.", 1, true) ~= nil
+  end, 5000, "allow_always should send acceptForSession")
+  cfg_mod.options.auto_prompt_permissions = orig_auto_perm
+  vim.api.nvim_buf_delete(v.buf, { force = true })
+end)
+
+run_test("permission requests auto-popup in chat buffer, on BufEnter, on queue, and respect dismiss and config", function()
+  local cfg_mod = require("buffer-chat.config")
+  assert_true(cfg_mod.options.auto_prompt_permissions == true, "auto_prompt_permissions should default to true")
+
+  local orig_select = vim.ui.select
+  local orig_auto_perm = cfg_mod.options.auto_prompt_permissions
+  local v = bc.open({ provider = "mock_agy", cwd = root })
+  wait_for(function()
+    return v.session.state == "idle"
+  end, 5000, "agy ready for permission auto-popup tests")
+
+  local other_buf = vim.api.nvim_create_buf(false, true)
+  local ok_run, err_run = pcall(function()
+    -- 1. Background permission does not auto-popup in another buffer, then pops up on BufEnter
+    local calls = 0
+    local last_prompt = nil
+    local last_kind = nil
+    local next_choice = nil
+    vim.ui.select = function(items, opts, on_choice)
+      calls = calls + 1
+      last_prompt = opts and opts.prompt or nil
+      last_kind = opts and opts.kind or nil
+      if type(next_choice) == "function" then
+        next_choice(items, on_choice)
+      else
+        on_choice(items[1])
+      end
+    end
+
+    vim.api.nvim_set_current_buf(other_buf)
+    local resolved_1 = nil
+    v.session:_on_event({
+      type = "permission",
+      tool_call = { title = "run_command", rawInput = { CommandLine = "echo\nhello" } },
+      options = {
+        { optionId = "allow_once", name = "Allow once", kind = "allow_once" },
+        { optionId = "reject_once", name = "Reject", kind = "reject_once" },
+      },
+      respond = function(opt)
+        resolved_1 = opt and opt.optionId or "cancelled"
+      end,
+    })
+    vim.wait(80, function()
+      return false
+    end, 20)
+    assert_true(calls == 0, "permission should not auto-popup while in another buffer")
+    assert_true(#v.session.pending_permissions == 1, "permission should remain pending in background")
+
+    -- Dismiss first auto-popup on BufEnter -> stays pending and does not re-pop on second BufEnter
+    next_choice = function(_, on_choice)
+      on_choice(nil)
+    end
+    vim.api.nvim_set_current_buf(v.buf)
+    wait_for(function()
+      return calls == 1
+    end, 2000, "permission auto-popup on BufEnter")
+    assert_true(last_prompt == "Permission: run_command: echo hello", "unexpected formatted permission prompt: " .. tostring(last_prompt))
+    assert_true(last_kind == "buffer_chat_permission", "expected buffer_chat_permission kind")
+    assert_true(#v.session.pending_permissions == 1 and resolved_1 == nil, "dismissed permission should remain pending")
+
+    vim.api.nvim_set_current_buf(other_buf)
+    vim.api.nvim_set_current_buf(v.buf)
+    vim.wait(80, function()
+      return false
+    end, 20)
+    assert_true(calls == 1, "dismissed permission should not re-popup on BufEnter")
+
+    -- Manual select re-opens picker and resolves it
+    next_choice = function(items, on_choice)
+      on_choice(items[1])
+    end
+    permission.respond(v.session, "select")
+    assert_true(calls == 2 and resolved_1 == "allow_once", "manual select should resolve dismissed permission")
+    assert_true(#v.session.pending_permissions == 0, "pending permissions should be empty after resolve")
+
+    -- 2. Queued permissions auto-popup sequentially
+    calls = 0
+    local resolved_q = {}
+    local held_cb = nil
+    local held_items = nil
+    next_choice = function(items, on_choice)
+      if calls == 1 then
+        held_items = items
+        held_cb = on_choice
+      else
+        on_choice(items[1])
+      end
+    end
+    v.session:_on_event({
+      type = "permission",
+      tool_call = { title = "run_command: first" },
+      options = { { optionId = "a1", name = "Allow 1", kind = "allow_once" } },
+      respond = function(opt)
+        resolved_q[#resolved_q + 1] = opt and opt.optionId
+      end,
+    })
+    v.session:_on_event({
+      type = "permission",
+      tool_call = { title = "run_command: second" },
+      options = { { optionId = "a2", name = "Allow 2", kind = "allow_once" } },
+      respond = function(opt)
+        resolved_q[#resolved_q + 1] = opt and opt.optionId
+      end,
+    })
+    wait_for(function()
+      return calls == 1 and held_cb ~= nil
+    end, 2000, "first queued permission popped up")
+    vim.wait(60, function()
+      return false
+    end, 20)
+    assert_true(calls == 1, "second queued permission should wait until first resolves")
+    held_cb(held_items[1])
+    wait_for(function()
+      return calls == 2 and #resolved_q == 2
+    end, 2000, "second queued permission popped up after first resolved")
+    assert_true(resolved_q[1] == "a1" and resolved_q[2] == "a2", "queued permissions resolved out of order")
+
+    -- 3. Disabling auto_prompt_permissions suppresses auto-popup
+    calls = 0
+    cfg_mod.options.auto_prompt_permissions = false
+    v.session:_on_event({
+      type = "permission",
+      tool_call = { title = "run_command: manual" },
+      options = { { optionId = "am", name = "Allow manual", kind = "allow_once" } },
+      respond = function() end,
+    })
+    vim.wait(80, function()
+      return false
+    end, 20)
+    assert_true(calls == 0, "auto_prompt_permissions = false should suppress auto-popup")
+    permission.respond(v.session, "allow_once")
+    assert_true(#v.session.pending_permissions == 0, "manual allow_once should resolve when auto_prompt_permissions = false")
+  end)
+
+  vim.ui.select = orig_select
+  cfg_mod.options.auto_prompt_permissions = orig_auto_perm
+  if vim.api.nvim_buf_is_valid(other_buf) then
+    vim.api.nvim_buf_delete(other_buf, { force = true })
+  end
+  if vim.api.nvim_buf_is_valid(v.buf) then
+    vim.api.nvim_buf_delete(v.buf, { force = true })
+  end
+  if not ok_run then
+    error(err_run, 0)
+  end
+end)
+
+run_test("thinking persists across turn phases and animates thought and tool calls", function()
+  local now = 10 * 1e9
+  local base_blocks = {
+    { id = "u1", kind = "user", text = "inspect repo" },
+    { id = "th1", kind = "thought", text = "first thought\nsecond line", expanded = true },
+    {
+      id = "tc1",
+      kind = "tool_call",
+      tool_call_id = "tc1",
+      title = "run_command: ls",
+      tool_kind = "execute",
+      status = "completed",
+      started_ns = now - 1.5e9,
+      ended_ns = now,
+    },
+  }
+  local s = {
+    provider_name = "test",
+    state = "thinking",
+    _thinking_started_ns = now - 2e9,
+    blocks = vim.deepcopy(base_blocks),
+  }
+
+  -- 1. Thinking... stays visible after completed tool_call (not only after user)
+  local lines, _, _, anim_targets, decor = render.build_transcript(s)
+  local txt = table.concat(lines, "\n")
+  assert_true(txt:find("Thinking...", 1, true) ~= nil, "Thinking... should persist after completed tool_call:\n" .. txt)
+  local has_think_target = false
+  for _, t in ipairs(anim_targets) do
+    if t.kind == "thinking" then
+      has_think_target = true
+    end
+  end
+  assert_true(has_think_target, "expected thinking anim target")
+  local has_border, has_dur = false, false
+  for _, d in ipairs(decor) do
+    if d.virt_text_pos == "overlay" and d.virt_text[1][1] == "│" then
+      has_border = true
+    elseif d.virt_text_pos == "eol" and d.virt_text[1][1]:find("1.5s", 1, true) then
+      has_dur = true
+    end
+  end
+  assert_true(has_border, "expanded thought should have vertical border decoration")
+  assert_true(has_dur, "completed tool_call should show duration eol decoration")
+
+  -- 2. Active thought header gets thought shimmer target + Thinking... stays visible
+  s.blocks[#s.blocks + 1] = { id = "th2", kind = "thought", text = "second thought", expanded = false }
+  lines, _, _, anim_targets = render.build_transcript(s)
+  assert_true(table.concat(lines, "\n"):find("Thinking...", 1, true) ~= nil, "Thinking... should stay visible during thought block")
+  local found_thought_anim, found_think_anim = false, false
+  for _, t in ipairs(anim_targets) do
+    if t.kind == "thought" then
+      found_thought_anim = true
+    elseif t.kind == "thinking" then
+      found_think_anim = true
+    end
+  end
+  assert_true(found_thought_anim and found_think_anim, "expected both thought and thinking anim targets")
+
+  -- 3. Running tool call animates and suppresses duplicate bottom Thinking...
+  s.blocks[#s.blocks + 1] = {
+    id = "tc2",
+    kind = "tool_call",
+    tool_call_id = "tc2",
+    title = "read_file foo.lua",
+    tool_kind = "read",
+    status = "in_progress",
+    started_ns = now - 0.8e9,
+  }
+  lines, _, _, anim_targets = render.build_transcript(s)
+  assert_true(table.concat(lines, "\n"):find("Thinking...", 1, true) == nil, "Thinking... should yield to running tool spinner")
+  assert_true(#anim_targets == 1 and anim_targets[1].kind == "tool", "expected single running tool anim target")
+
+  -- 4. Subagent tool_call shifts anim_target columns by sub_prefix
+  local sub_s = {
+    provider_name = "test",
+    state = "thinking",
+    blocks = {
+      { id = "u1", kind = "user", text = "hi" },
+      {
+        id = "tc_sub",
+        kind = "tool_call",
+        tool_call_id = "tc_sub",
+        title = "read_file bar.lua",
+        tool_kind = "read",
+        status = "in_progress",
+        parent_id = "p1",
+      },
+    },
+  }
+  local sub_lines, _, _, sub_anim = render.build_transcript(sub_s)
+  assert_true(#sub_anim == 1, "expected subagent tool anim target")
+  local sub_line = sub_lines[sub_anim[1].row + 1] or ""
+  assert_true(sub_line:sub(sub_anim[1].col_start + 1, sub_anim[1].col_end) == "[in_progress]", "subagent anim span misaligned: " .. sub_line)
+  assert_true(sub_anim[1].spinner_col == sub_anim[1].col_start, "subagent spinner_col misaligned")
+
+  -- 5. build_animation_extmarks advances spinner, shimmer, elapsed, and tool bar
+  local t_think = { row = 0, kind = "thinking", spinner_col = 0, col_start = 0, col_end = 11, started_ns = now - 1.2e9 }
+  local m0 = render.build_animation_extmarks(t_think, "Thinking...", 0, now)
+  local m1 = render.build_animation_extmarks(t_think, "Thinking...", 1, now)
+  assert_true(m0[1].opts.virt_text[1][1] ~= m1[1].opts.virt_text[1][1], "thinking spinner should advance per frame")
+  assert_true(m0[#m0].opts.virt_text_pos == "eol" and m0[#m0].opts.virt_text[1][1]:find("1.2s", 1, true) ~= nil, "thinking elapsed eol missing")
+  local t_tool = { row = 0, kind = "tool", spinner_col = 4, col_start = 4, col_end = 17, started_ns = now - 0.6e9 }
+  local tm0 = render.build_animation_extmarks(t_tool, "▸ [in_progress] ls", 0, now)
+  local tm2 = render.build_animation_extmarks(t_tool, "▸ [in_progress] ls", 2, now)
+  assert_true(tm0[#tm0].opts.virt_text[2][1] ~= tm2[#tm2].opts.virt_text[2][1], "tool activity bar should animate")
+
+  -- 6. Session transitions streaming -> thinking on subsequent thought_delta and completed tool_call
+  local session_mod = require("buffer-chat.session")
+  local sess = session_mod.new("mock_codex", {
+    adapter = "codex",
+    cmd = { "python3", mock_cli, "codex" },
+    cwd = root,
+  })
+  sess._started = true
+  sess._turn_active = true
+  sess:_set_state("thinking")
+  sess.blocks[#sess.blocks + 1] = { id = "u1", kind = "user", text = "hi" }
+  sess:_on_event({ type = "assistant_delta", text = "first text" })
+  assert_true(sess.state == "streaming" and sess._thinking_started_ns == nil, "assistant_delta should switch to streaming and clear thinking timer")
+  sess:_on_event({ type = "thought_delta", text = "subsequent thought" })
+  assert_true(sess.state == "thinking" and type(sess._thinking_started_ns) == "number", "thought_delta should switch back to thinking")
+  sess:_on_event({ type = "assistant_delta", text = "more text" })
+  assert_true(sess.state == "streaming", "assistant_delta should switch back to streaming")
+  sess:_on_event({ type = "tool_call", id = "t1", title = "ls", status = "in_progress" })
+  assert_true(sess.state == "streaming", "starting tool_call during streaming keeps streaming until completion")
+  sess:_on_event({ type = "tool_call", id = "t1", status = "completed" })
+  assert_true(sess.state == "thinking" and type(sess._thinking_started_ns) == "number", "completing last tool_call should return to thinking")
+
+  -- 7. Live View animation extmarks update without modifying buffer lines and clear on idle
+  local v = bc.open({ provider = "mock_codex", cwd = root })
+  wait_for(function()
+    return v.session.state == "idle"
+  end, 5000, "codex ready for anim test")
+  local anim_ns = vim.api.nvim_get_namespaces()["buffer_chat_anim"]
+  assert_true(anim_ns ~= nil, "buffer_chat_anim namespace should exist")
+  v.session._turn_active = true
+  v.session:_set_state("thinking")
+  v.session.blocks[#v.session.blocks + 1] = { id = "u_anim", kind = "user", text = "hi" }
+  v:render_now()
+  local before_lines = vim.api.nvim_buf_get_lines(v.buf, 0, -1, false)
+  local marks_f0 = vim.api.nvim_buf_get_extmarks(v.buf, anim_ns, 0, -1, { details = true })
+  assert_true(#marks_f0 > 0, "expected anim extmarks while thinking")
+  v._anim_frame = v._anim_frame + 1
+  v:_render_animation_frame()
+  local marks_f1 = vim.api.nvim_buf_get_extmarks(v.buf, anim_ns, 0, -1, { details = true })
+  local after_lines = vim.api.nvim_buf_get_lines(v.buf, 0, -1, false)
+  assert_true(vim.deep_equal(before_lines, after_lines), "animation frame must not modify buffer lines")
+  local function find_inline_spinner(marks)
+    for _, m in ipairs(marks) do
+      if m[4] and m[4].virt_text_pos == "inline" and m[4].virt_text then
+        return m[4].virt_text[1][1]
+      end
+    end
+    return nil
+  end
+  local sp0 = find_inline_spinner(marks_f0)
+  local sp1 = find_inline_spinner(marks_f1)
+  assert_true(sp0 ~= nil and sp1 ~= nil and sp0 ~= sp1, "view animation frame should advance spinner")
+  v.session._turn_active = false
+  v.session:_set_state("idle")
+  v:render_now()
+  local marks_idle = vim.api.nvim_buf_get_extmarks(v.buf, anim_ns, 0, -1, { details = true })
+  assert_true(#marks_idle == 0, "anim extmarks should clear when idle")
+  vim.api.nvim_buf_delete(v.buf, { force = true })
 end)
 
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
