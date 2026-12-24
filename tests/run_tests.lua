@@ -3140,6 +3140,54 @@ run_test("thinking persists across turn phases and animates thought and tool cal
   vim.api.nvim_buf_delete(v.buf, { force = true })
 end)
 
+run_test("claude resume shows CLI tags as readable text", function()
+  local claude = require("buffer-chat.drivers.claude")
+  local old_home = vim.env.HOME
+  local home = vim.fn.tempname()
+  local dir = home .. "/.claude/projects/-tmp-tagged"
+  vim.fn.mkdir(dir, "p")
+  local function user(content, meta)
+    return vim.json.encode({ type = "user", isMeta = meta, message = { role = "user", content = content } })
+  end
+  local function note(status, summary)
+    return "<task-notification>\n<task-id>x1</task-id>\n<status>" .. status .. "</status>\n<summary>"
+      .. summary .. "</summary>\n<note>internal</note>\n</task-notification>"
+  end
+  local pasted = "<div>my own markup</div>\n<task-id>keep</task-id>"
+  vim.fn.writefile({
+    user("<local-command-caveat>hidden</local-command-caveat>", true),
+    user({ { type = "text", text = note("stopped", "Shell &lt;a&gt; stopped") } }),
+    user(note("failed", "Build broke")),
+    user("<command-name>/model</command-name>\n  <command-message>model</command-message>\n  <command-args>opus</command-args>"),
+    user("<local-command-stdout>Model set</local-command-stdout>"),
+    user("<system-reminder>secret</system-reminder>\nreal question"),
+    user(pasted),
+  }, dir .. "/sess.jsonl")
+
+  local events, sessions = {}, nil
+  local ok, err = pcall(function()
+    vim.env.HOME = home
+    local drv = claude.new({ cwd = "/tmp/tagged", cmd = { "true" }, on_event = function() end })
+    drv._emit = function(_, ev) events[#events + 1] = (ev.level or ev.type) .. ":" .. ev.text end
+    drv:_replay_transcript("sess")
+    claude.list_sessions({}, "/tmp/tagged", function(a, b) sessions = type(a) == "table" and a or b end)
+    wait_for(function() return sessions ~= nil end, 2000, "session list")
+  end)
+  vim.env.HOME = old_home
+  vim.fn.delete(home, "rf")
+  assert_true(ok, tostring(err))
+  local want = {
+    "info:Task update: Shell <a> stopped",
+    "error:Task update: Build broke",
+    "user:/model opus",
+    "info:Model set",
+    "user:real question",
+    "user:" .. pasted,
+  }
+  assert_true(vim.deep_equal(events, want), "replayed events: " .. vim.inspect(events))
+  assert_true(vim.inspect(sessions):find('"/model opus"', 1, true) ~= nil, "title: " .. vim.inspect(sessions))
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")

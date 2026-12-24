@@ -301,6 +301,86 @@ local function candidate_project_dirs(cwd)
 end
 
 ---@param path string
+---Tags the CLI wraps around its own entries in the transcript.
+local CLI_TAGS = {
+  ["task-notification"] = true,
+  ["command-name"] = true,
+  ["command-message"] = true,
+  ["command-args"] = true,
+  ["local-command-caveat"] = true,
+  ["local-command-stdout"] = true,
+  ["local-command-stderr"] = true,
+  ["bash-input"] = true,
+  ["bash-stdout"] = true,
+  ["bash-stderr"] = true,
+  ["system-reminder"] = true,
+}
+
+---Turn a stored user text into readable events. Only leading CLI tags are
+---interpreted, so markup the user typed is kept as is.
+---@param text string
+---@return table[]
+local function user_text_events(text)
+  local events = {}
+  local command, args = nil, nil
+  local rest = text
+  while true do
+    local tag, body_start = rest:match("^%s*<([%l%-]+)>()")
+    if not tag or not CLI_TAGS[tag] then
+      break
+    end
+    local close_start, close_end = rest:find("</" .. tag .. ">", body_start, true)
+    if not close_start then
+      break
+    end
+    local body = vim.trim(rest:sub(body_start, close_start - 1))
+    rest = rest:sub(close_end + 1)
+    if tag == "task-notification" then
+      local status = vim.trim(body:match("<status>(.-)</status>") or "")
+      local summary = vim.trim(body:match("<summary>(.-)</summary>") or "")
+      summary = summary:gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&amp;", "&")
+      if summary == "" then
+        summary = status ~= "" and status or "done"
+      end
+      events[#events + 1] = {
+        type = "notice",
+        level = status == "failed" and "error" or "info",
+        text = "Task update: " .. summary,
+      }
+    elseif tag == "command-name" then
+      command = body
+    elseif tag == "command-args" then
+      args = body
+    elseif tag == "bash-input" and body ~= "" then
+      events[#events + 1] = { type = "user", text = "! " .. body, replayed = true }
+    elseif (tag:find("stdout", 1, true) or tag:find("stderr", 1, true)) and body ~= "" then
+      events[#events + 1] = { type = "notice", level = "info", text = body }
+    end
+  end
+  if command and command ~= "" then
+    local line = (args and args ~= "") and (command .. " " .. args) or command
+    table.insert(events, 1, { type = "user", text = line, replayed = true })
+  end
+  if rest:find("%S") then
+    if rest ~= text then
+      rest = vim.trim(rest)
+    end
+    events[#events + 1] = { type = "user", text = rest, replayed = true }
+  end
+  return events
+end
+
+---@param text string
+---@return string?
+local function title_from_user_text(text)
+  for _, ev in ipairs(user_text_events(text)) do
+    if ev.type == "user" then
+      return (ev.text:gsub("[\r\n]+", " "):sub(1, 80))
+    end
+  end
+  return nil
+end
+
 ---@return string?
 local function extract_session_title(path)
   local f = io.open(path, "r")
@@ -322,15 +402,17 @@ local function extract_session_title(path)
       elseif obj.type == "custom-title" and type(obj.customTitle) == "string" and obj.customTitle ~= "" then
         title = obj.customTitle
         break
-      elseif not title and obj.type == "user" and type(obj.message) == "table" then
+      elseif not title and obj.type == "user" and obj.isMeta ~= true and type(obj.message) == "table" then
         local c = obj.message.content
         if type(c) == "string" and c ~= "" then
-          title = c:gsub("[\r\n]+", " "):sub(1, 80)
+          title = title_from_user_text(c)
         elseif type(c) == "table" then
           for _, blk in ipairs(c) do
             if type(blk) == "table" and blk.type == "text" and type(blk.text) == "string" and blk.text ~= "" then
-              title = blk.text:gsub("[\r\n]+", " "):sub(1, 80)
-              break
+              title = title_from_user_text(blk.text)
+              if title then
+                break
+              end
             end
           end
         end
@@ -590,14 +672,24 @@ function ClaudeDriver:_replay_transcript(session_id)
       if ok and type(obj) == "table" and type(obj.message) == "table" then
         if obj.type == "user" then
           local c = obj.message.content
-          if type(c) == "string" and c ~= "" then
-            self:_emit({ type = "user", text = c, replayed = true })
+          -- Meta entries are context for the model, not something the user said.
+          local show_text = obj.isMeta ~= true
+          if type(c) == "string" then
+            for _, ev in ipairs(show_text and user_text_events(c) or {}) do
+              self:_emit(ev)
+            end
           elseif type(c) == "table" then
             local text_parts = {}
             for _, blk in ipairs(c) do
               if type(blk) == "table" then
-                if blk.type == "text" and type(blk.text) == "string" and blk.text ~= "" then
-                  text_parts[#text_parts + 1] = blk.text
+                if blk.type == "text" and type(blk.text) == "string" and show_text then
+                  for _, ev in ipairs(user_text_events(blk.text)) do
+                    if ev.type == "user" then
+                      text_parts[#text_parts + 1] = ev.text
+                    else
+                      self:_emit(ev)
+                    end
+                  end
                 elseif blk.type == "tool_result" and blk.tool_use_id then
                   self:_emit({
                     type = "tool_call",
