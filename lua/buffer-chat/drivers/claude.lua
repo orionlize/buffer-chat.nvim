@@ -27,6 +27,21 @@ local DEFAULT_EFFORTS = {
   { value = "max", name = "Max" },
 }
 
+local DEFAULT_PERMISSION_MODE = "auto"
+
+---Custom commands do not receive our flags, so only a configured mode or the CLI default applies there.
+---@param cfg table
+---@return string
+local function initial_permission_mode(cfg)
+  for _, mode in ipairs({ cfg.permission_mode or false, cfg.initial_mode or false }) do
+    if type(mode) == "string" and mode ~= "" then
+      return mode
+    end
+  end
+  local is_custom = type(cfg.cmd) == "table" and #cfg.cmd > 0
+  return is_custom and "manual" or DEFAULT_PERMISSION_MODE
+end
+
 ---@param cfg table
 ---@param resume_session_id? string
 ---@return string[]
@@ -51,11 +66,8 @@ local function build_cmd(cfg, resume_session_id)
       cmd[#cmd + 1] = "--model"
       cmd[#cmd + 1] = cfg.model
     end
-    local perm_mode = cfg.permission_mode or cfg.initial_mode
-    if type(perm_mode) == "string" and perm_mode ~= "" then
-      cmd[#cmd + 1] = "--permission-mode"
-      cmd[#cmd + 1] = perm_mode
-    end
+    cmd[#cmd + 1] = "--permission-mode"
+    cmd[#cmd + 1] = initial_permission_mode(cfg)
     if type(cfg.effort) == "string" and cfg.effort ~= "" then
       cmd[#cmd + 1] = "--effort"
       cmd[#cmd + 1] = cfg.effort
@@ -411,7 +423,7 @@ function M.new(opts)
     _pcfg = pcfg,
     _transport = nil,
     _session_id = nil,
-    _mode = pcfg.permission_mode or pcfg.initial_mode or "manual",
+    _mode = initial_permission_mode(pcfg),
     _model = pcfg.model or "default",
     _effort = pcfg.effort or "high",
     _models = DEFAULT_MODELS,
@@ -1232,7 +1244,7 @@ function ClaudeDriver:set_config_option(config_id, value, cb)
     self:set_model(tostring(value), cb)
   elseif config_id == "thought_level" or config_id == "effort" then
     local effort = tostring(value)
-    self:_send_control({ subtype = "set_effort", effort = effort }, function(err)
+    self:_send_control({ subtype = "apply_flag_settings", settings = { effortLevel = effort } }, function(err)
       if not err then
         self._effort = effort
         self:_emit({ type = "config", config_options = build_config_options(self._mode, self._effort) })

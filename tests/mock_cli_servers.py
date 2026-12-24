@@ -399,10 +399,10 @@ def run_claude():
                     "type": "control_response",
                     "response": {"subtype": "success", "request_id": req_id, "response": {"model": model}},
                 })
-            elif subtype == "set_effort":
+            elif subtype == "apply_flag_settings" and "effortLevel" in (req.get("settings") or {}):
                 send({
                     "type": "control_response",
-                    "response": {"subtype": "success", "request_id": req_id, "response": {"effort": req.get("effort")}},
+                    "response": {"subtype": "success", "request_id": req_id},
                 })
             elif subtype == "interrupt":
                 if active_cancel:
@@ -411,6 +411,15 @@ def run_claude():
                 send({
                     "type": "control_response",
                     "response": {"subtype": "success", "request_id": req_id, "response": {}},
+                })
+            else:
+                send({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "error",
+                        "request_id": req_id,
+                        "error": f"Unsupported control request subtype: {subtype}",
+                    },
                 })
             continue
 

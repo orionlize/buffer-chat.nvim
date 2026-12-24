@@ -12,8 +12,8 @@ Minimal, buffer-native **direct CLI** chat client for Neovim `0.13+`. No externa
 | Provider | Status with the real CLI |
 | --- | --- |
 | `agy` | Passed |
-| Claude Code (`claude`) | Pending |
-| Codex (`codex`) | Pending |
+| Claude Code (`claude`) | Passed |
+| Codex (`codex`) | Passed |
 
 ## Setup (lazy.nvim / LazyVim)
 
@@ -33,7 +33,7 @@ Minimal, buffer-native **direct CLI** chat client for Neovim `0.13+`. No externa
 | Provider | CLI command | Notes |
 | --- | --- | --- |
 | `agy` | `agy acp --stdio` | Uses the built-in Agent Client Protocol (ACP) server for streaming, interactive permissions, session resume, and configuration changes. |
-| `claude` | `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio` | Persistent NDJSON + control protocol (`can_use_tool`, `interrupt`, `set_permission_mode`, `set_model`, `set_effort`); session listing reads `~/.claude/projects/`. |
+| `claude` | `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio` | Persistent NDJSON + control protocol (`can_use_tool`, `interrupt`, `set_permission_mode`, `set_model`, `apply_flag_settings`); session listing reads `~/.claude/projects/`. |
 | `codex` | `codex app-server --stdio` | Built-in Codex CLI JSON-RPC v2 stdio server (no `codex-acp`); supports streaming deltas, diffs, plans, approval prompts, `turn/interrupt`, `model/list`, `thread/list`, and `thread/resume`. |
 
 Authentication:
@@ -63,6 +63,8 @@ opts = {
   },
 }
 ```
+
+`claude` starts in `auto` permission mode by default; set `permission_mode` (e.g. `"manual"`) to override it. With a custom `cmd`, pass `--permission-mode` yourself.
 
 ## Commands
 
