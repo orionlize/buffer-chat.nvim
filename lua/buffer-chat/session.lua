@@ -8,7 +8,7 @@ local M = {}
 
 ---@class buffer_chat.Block
 ---@field id string
----@field kind "user"|"assistant"|"thought"|"tool_call"|"plan"|"permission"|"notice"|"changes"
+---@field kind "user"|"assistant"|"thought"|"tool_call"|"plan"|"permission"|"notice"|"changes"|"status"
 ---@field text? string
 ---@field replayed? boolean
 ---@field expanded? boolean
@@ -38,8 +38,15 @@ local M = {}
 ---@field questions? table[]
 ---@field files? buffer_chat.ChangedFile[] files edited during a turn
 ---@field changes? buffer_chat.Change[] proposed file changes of a permission request
+---@field targets? string[] providers mentioned in a group message
+---@field link? string buffer name of an agent's log (group status line)
+---@field active? boolean the agent is working (group status line)
+---@field started_ns? integer
 
 ---@class buffer_chat.Session
+---@field group? buffer_chat.Group the group chat this session works for
+---@field group_name? string name of this session in the group, such as "claude#2"
+---@field log_url? string name of the buffer that shows this session, if it works for a group
 ---@field provider_name string
 ---@field adapter string
 ---@field cwd string
@@ -97,7 +104,7 @@ end
 
 ---@param provider_name string
 ---@param provider_cfg buffer_chat.ResolvedProvider|table
----@param opts? { cwd?: string, auth_hint?: string, warm_client?: table, on_change?: fun(reason: string), on_permission?: fun(block: buffer_chat.Block) }
+---@param opts? { cwd?: string, auth_hint?: string, warm_client?: table, block_prefix?: string, on_change?: fun(reason: string), on_permission?: fun(block: buffer_chat.Block) }
 ---@return buffer_chat.Session
 function M.new(provider_name, provider_cfg, opts)
   opts = opts or {}
@@ -123,6 +130,7 @@ function M.new(provider_name, provider_cfg, opts)
     stderr_tail = {},
     input_history = {},
     _block_seq = 0,
+    _block_prefix = opts.block_prefix or "",
     _tool_blocks = {},
     _turn_plan_block = nil,
     _reject_reasons = {},
@@ -250,7 +258,7 @@ end
 ---@return string
 function Session:_next_block_id()
   self._block_seq = self._block_seq + 1
-  return "blk_" .. tostring(self._block_seq)
+  return self._block_prefix .. "blk_" .. tostring(self._block_seq)
 end
 
 ---Index of the last block that is not a mid-turn message still waiting for the agent.
@@ -395,8 +403,9 @@ end
 
 ---@param text string
 ---@param on_done? fun(err?: any, res?: table) called once when the turn ends
+---@param opts? { shown?: string } shown: text for the transcript, if not the prompt itself
 ---@return boolean, string?
-function Session:send_prompt(text, on_done)
+function Session:send_prompt(text, on_done, opts)
   local trimmed = vim.trim(text or "")
   if trimmed == "" then
     return false, "prompt is empty"
@@ -415,7 +424,7 @@ function Session:send_prompt(text, on_done)
   self.blocks[#self.blocks + 1] = {
     id = self:_next_block_id(),
     kind = "user",
-    text = trimmed,
+    text = opts and opts.shown or trimmed,
     replayed = false,
   }
   self._turn_active = true

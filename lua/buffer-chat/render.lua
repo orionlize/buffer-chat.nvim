@@ -517,7 +517,21 @@ function M.build_transcript(session)
   end
   lines[#lines + 1] = ""
 
-  if #session.blocks == 0 then
+  if #session.blocks == 0 and session.is_group then
+    for _, l in ipairs({
+      "Mention a provider to ask it: @" .. table.concat(config.provider_names(), ", @"),
+      "Add after:name to make it wait for another provider: @"
+        .. (config.provider_names()[1] or "a")
+        .. " after:"
+        .. (config.provider_names()[2] or "b")
+        .. " ...",
+      "Messages without a mention are kept as notes. /clear deletes all messages.",
+    }) do
+      hls[#hls + 1] = { row = #lines, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+      lines[#lines + 1] = l
+    end
+    lines[#lines + 1] = ""
+  elseif #session.blocks == 0 then
     local row = #lines
     local msg = session.state == "starting" and "Starting CLI session..." or "Session ready. Write a message below."
     lines[#lines + 1] = msg
@@ -527,7 +541,21 @@ function M.build_transcript(session)
 
   local prev_kind = nil
   local assistant_header_shown = false
+  local prev_turn = nil
   for blk_idx, blk in ipairs(session.blocks) do
+    -- In a group, every task of an agent starts with the agent's name.
+    local turn = session.turn_of and session.turn_of[blk.id] or nil
+    local assistant_header = "## " .. (turn and turn.name or "Assistant")
+    if turn and turn ~= prev_turn then
+      if prev_kind ~= nil then
+        lines[#lines + 1] = ""
+      end
+      hls[#hls + 1] = { row = #lines, col_start = 0, col_end = -1, hl_group = "BufferChatRoleAssistant" }
+      lines[#lines + 1] = assistant_header
+      assistant_header_shown = true
+      prev_kind = "user"
+    end
+    prev_turn = turn
     local start_row = #lines
     local anchor_row = nil
 
@@ -543,7 +571,8 @@ function M.build_transcript(session)
         applied = " (mid-turn)",
         dropped = " (mid-turn, not applied)",
       })[blk.steer]
-      lines[#lines + 1] = "## You" .. (steer_label or "")
+      local target_label = blk.targets and (" → " .. table.concat(blk.targets, ", ")) or ""
+      lines[#lines + 1] = "## You" .. target_label .. (steer_label or "")
       hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "BufferChatRoleUser" }
       push_text(lines, blk.text or "", true)
     elseif blk.kind == "assistant" or blk.kind == "thought" or blk.kind == "tool_call" or blk.kind == "plan" then
@@ -554,7 +583,7 @@ function M.build_transcript(session)
           start_row = #lines
         end
         local hdr_row = #lines
-        lines[#lines + 1] = "## Assistant"
+        lines[#lines + 1] = assistant_header
         hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "BufferChatRoleAssistant" }
       elseif prev_kind ~= blk.kind and prev_kind ~= "user" then
         lines[#lines + 1] = ""
@@ -882,6 +911,25 @@ function M.build_transcript(session)
           hls[#hls + 1] = { row = row, col_start = #lines[row + 1] - #unsaved, col_end = #lines[row + 1], hl_group = "BufferChatError" }
         end
       end
+    elseif blk.kind == "status" then
+      local link = blk.link and string.format("[log](%s)", blk.link) or nil
+      lines[#lines + 1] = blk.text .. (link and (" · " .. link) or "")
+      local hl = blk.level == "error" and "BufferChatError" or (blk.active and "BufferChatThinking" or "BufferChatMuted")
+      hls[#hls + 1] = { row = start_row, col_start = 0, col_end = #blk.text, hl_group = hl }
+      if link then
+        local line_len = #lines[#lines]
+        hls[#hls + 1] = { row = start_row, col_start = line_len - #link, col_end = line_len, hl_group = "BufferChatPath" }
+      end
+      if blk.active then
+        anim_targets[#anim_targets + 1] = {
+          row = start_row,
+          kind = "thinking",
+          col_start = 0,
+          col_end = #blk.text,
+          spinner_col = 0,
+          started_ns = blk.started_ns,
+        }
+      end
     elseif blk.kind == "notice" then
       local r = #lines
       if blk.tag == "compaction" then
@@ -903,7 +951,7 @@ function M.build_transcript(session)
       local sub_prefix = "  │ "
       for row_idx = start_row + 1, #lines do
         local line = lines[row_idx]
-        if line ~= "## Assistant" and line ~= "" then
+        if line ~= assistant_header and line ~= "" then
           lines[row_idx] = sub_prefix .. line
           for hi = #hls, 1, -1 do
             local h = hls[hi]
@@ -969,7 +1017,10 @@ end
 ---@param session buffer_chat.Session
 ---@return string
 function M.build_winbar(session)
-  local parts = { "buffer-chat", session.provider_name }
+  if session.is_group then
+    return " " .. util.escape_statusline(table.concat(session:winbar_parts(), " │ ")) .. " "
+  end
+  local parts = { "buffer-chat", session.group_name or session.provider_name }
   local model = session:model_label()
   if model ~= "" then
     parts[#parts + 1] = model

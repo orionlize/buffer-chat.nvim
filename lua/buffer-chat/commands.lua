@@ -285,6 +285,10 @@ end
 local function resume_session(provider_name, session_id)
   local target_buf = vim.api.nvim_get_current_buf()
   local cur_view = view_mod.get(target_buf)
+  if cur_view and (cur_view.session.is_group or cur_view.session.group) then
+    -- Never replace a group chat, or the log of one of its agents, with a resumed session.
+    cur_view, target_buf = nil, nil
+  end
 
   if session_id and session_id ~= "" then
     if provider_name and provider_name ~= "" then
@@ -456,6 +460,10 @@ function M.register()
     end,
     desc = "Resume a saved CLI session (:BufferChatResume [provider] [session_id])",
   })
+
+  vim.api.nvim_create_user_command("BufferChatGroup", function()
+    view_mod.open_group()
+  end, { desc = "Open the group chat of the current directory" })
 
   vim.api.nvim_create_user_command("BufferChatNext", function()
     view_mod.goto_waiting()

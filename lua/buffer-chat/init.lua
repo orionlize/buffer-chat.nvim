@@ -31,6 +31,12 @@ function M.open(opts)
   return view.open(opts)
 end
 
+---@param opts? { cwd?: string }
+---@return buffer_chat.View
+function M.open_group(opts)
+  return view.open_group(opts)
+end
+
 ---@param provider_name? string
 ---@param session_id? string
 function M.resume(provider_name, session_id)

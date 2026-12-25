@@ -3708,6 +3708,337 @@ run_test("quotes collect in the prompt, and hidden chats announce the end of a t
   assert_true(ok, tostring(err))
 end)
 
+---Run fn with a group chat whose providers are driven by the test.
+local function with_group(fn)
+  local group = require("buffer-chat.group")
+  local tmp = vim.fn.tempname()
+  local cwd = tmp .. "/project"
+  vim.fn.mkdir(cwd, "p")
+  local orig_stdpath, orig_notify = vim.fn.stdpath, vim.notify
+  vim.fn.stdpath = function(what)
+    return what == "state" and tmp .. "/state" or orig_stdpath(what)
+  end
+  local h = { cwd = cwd, group = group, views = {}, prompts = {}, finish = {}, notes = {} }
+  vim.notify = function(m) table.insert(h.notes, m) end
+  function h.open()
+    h.v = bc.open_group({ cwd = cwd })
+    h.g = h.v.session
+    table.insert(h.views, h.v)
+    -- Some CLIs are ready at once, so capture prompts from the moment a member exists.
+    h.g._new_member = function(self, name, provider)
+      local m, e = group._Group._new_member(self, name, provider)
+      m.driver.send_prompt = function(_, p, cb)
+        h.prompts[name] = h.prompts[name] or {}
+        table.insert(h.prompts[name], p)
+        h.finish[name] = cb
+      end
+      return m, e
+    end
+  end
+  function h.say(text)
+    h.v:clear_prompt()
+    h.v:append_prompt_text(text)
+    h.v:submit()
+  end
+  function h.wait_prompt(name, n)
+    wait_for(function() return h.prompts[name] and #h.prompts[name] == n end, 5000, name .. " prompt " .. n)
+    return h.prompts[name][n]
+  end
+  function h.done(name, text)
+    if text then
+      h.g.members[name]:_on_event({ type = "assistant_delta", text = text })
+    end
+    h.finish[name](nil, { stop_reason = "end_turn" })
+    vim.wait(30)
+  end
+  function h.text()
+    h.v:render_now()
+    return buf_text(h.v.buf)
+  end
+  function h.has(part)
+    local text = h.text()
+    assert_true(text:find(part, 1, true) ~= nil, "missing: " .. part .. "\nin:\n" .. text)
+  end
+  function h.lacks(part)
+    local text = h.text()
+    assert_true(text:find(part, 1, true) == nil, "unexpected: " .. part .. "\nin:\n" .. text)
+  end
+  local ok, err = pcall(function()
+    h.open()
+    fn(h)
+  end)
+  for _, v in ipairs(h.views) do
+    pcall(vim.api.nvim_buf_delete, v.buf, { force = true })
+  end
+  vim.wait(20)
+  vim.fn.stdpath, vim.notify = orig_stdpath, orig_notify
+  vim.fn.delete(tmp, "rf")
+  assert_true(ok, tostring(err))
+end
+
+run_test("group chat: notes, mentions, shared history, queueing, restore, and clear", function()
+  with_group(function(h)
+    local group, g = h.group, h.g
+    local mentions = group.parse_mentions("请@mock_claude看看, me@mock_agy @mock_agy/x.lua @mock_codex2 (@mock_codex). @mock_claude\n> @mock_agy")
+    assert_true(vim.deep_equal(mentions, { "mock_claude", "mock_codex" }), vim.inspect(mentions))
+    assert_true(bc.open_group({ cwd = h.cwd }) == h.v, "one group per directory")
+
+    h.say("note: use tabs")
+    assert_true(h.v:get_prompt_text() == "", "prompt should be cleared")
+    assert_true(next(g.members) == nil and not g:is_busy(), "a note starts nobody")
+    h.say("@mock_claude pick a name")
+    local p = h.wait_prompt("mock_claude", 1)
+    assert_true(p:find("note: use tabs", 1, true) and p:find('needs_reply="true">\n@mock_claude pick', 1, true), p)
+    h.has("## You → mock_claude\n@mock_claude pick a name\n\n## mock_claude\nThinking... · [log](buffer-chat://mock_claude/")
+
+    -- A second provider works at the same time; more work for a busy one is a separate task.
+    h.say("@mock_codex and @mock_claude#1 more")
+    p = h.wait_prompt("mock_codex", 1)
+    assert_true(p:find("- mock_claude (in progress): @mock_claude pick a name", 1, true) ~= nil, p)
+    h.has("## mock_claude\nQueued")
+    h.done("mock_codex", "codex says hi")
+    h.done("mock_claude", "call it Foo")
+    p = h.wait_prompt("mock_claude", 2)
+    assert_true(p:find('needs_reply="true">\n@mock_codex and @mock_claude#1 more', 1, true) ~= nil, p)
+    assert_true(p:find('<message from="mock_codex"[^\n]*>\ncodex says hi') ~= nil, p)
+    assert_true(not p:find("call it Foo", 1, true) and not p:find("use tabs", 1, true) and not p:find("You are", 1, true), "only unread messages: " .. p)
+    h.lacks("Queued")
+
+    -- Cancelling ends the turn and drops queued work.
+    h.say("@mock_claude#1 later")
+    g.members.mock_claude.driver.cancel = function() h.finish.mock_claude(nil, { stop_reason = "cancelled" }) end
+    g:cancel()
+    wait_for(function() return not g:is_busy() end, 5000, "cancelled")
+    vim.wait(50)
+    assert_true(#h.prompts.mock_claude == 2, "queued work should be dropped")
+    h.has("Cancelled before it started")
+
+    -- After a stop, the next mention starts a session that gets the whole chat.
+    local claude = g.members.mock_claude
+    g:stop()
+    h.say("@mock_claude again")
+    p = h.wait_prompt("mock_claude", 3)
+    assert_true(g.members.mock_claude ~= claude and p:find("use tabs", 1, true) and p:find("call it Foo", 1, true), p)
+    group.MAX_UNREAD_BYTES = 10
+    g._read.mock_codex = 0
+    local short = g:_build_prompt({ name = "mock_codex", msg = g.messages[2], deps = {} })
+    group.MAX_UNREAD_BYTES = 60000
+    assert_true(short:find("older messages are left out", 1, true) and short:find(group.log_path(h.cwd), 1, true), short)
+
+    -- Messages survive closing the buffer; the agents' logs do not.
+    local log_buf = h.v._logs[g.members.mock_claude].buf
+    vim.api.nvim_buf_delete(h.v.buf, { force = true })
+    wait_for(function() return not vim.api.nvim_buf_is_valid(log_buf) end, 1000, "logs deleted with the group")
+    h.open()
+    h.has("note: use tabs")
+    assert_true(h.text():find("## mock_claude\nDone · %d%d%d%d%-[^\n]*\n\ncall it Foo") ~= nil, h.text())
+
+    local items
+    require("buffer-chat.completion").get_completions(h.g, "@mock_c", 0, 7, function(res) items = res.items end)
+    wait_for(function() return items end, 5000, "completion")
+    assert_true(vim.iter(items):any(function(i) return i.label == "@mock_claude" end), "providers should be completed")
+
+    h.say("/clear")
+    assert_true(#h.v.session.messages == 0, "clear should empty the chat")
+    h.lacks("use tabs")
+    assert_true(vim.fn.filereadable(group.log_path(h.cwd)) == 0, "clear should delete the log")
+  end)
+end)
+
+run_test("group chat: agents show one status line, then their output; the rest is in their log", function()
+  with_group(function(h)
+    local g = h.g
+    h.say("@mock_claude fix it")
+    h.wait_prompt("mock_claude", 1)
+    local claude = g.members.mock_claude
+    claude:_on_event({ type = "thought_delta", text = "SECRET" })
+    claude:_on_event({ type = "assistant_delta", text = "Let me look." })
+    h.has("## mock_claude\nWriting... · [log]")
+    claude:_on_event({ type = "tool_call", id = "t", title = "Read\na.lua", status = "in_progress" })
+    h.has("## mock_claude\nRead a.lua · 1 tool call · [log]")
+    claude:_on_event({ type = "plan", entries = { { content = "one", status = "completed" }, { content = "two", status = "in_progress" } } })
+    h.has("## mock_claude\n[2/2] two · Read a.lua · 1 tool call · [log]")
+    claude:_on_event({ type = "tool_call", id = "t", status = "completed", raw_output = "OUT" })
+    h.lacks("SECRET")
+    h.lacks("Let me look")
+
+    -- An open question is shown and answered in the group, and gone afterwards.
+    local answered
+    claude:_on_event({ type = "permission", tool_call = { title = "Run x" }, options = { { optionId = "y", kind = "allow_once", name = "Yes" } }, respond = function(o) answered = o end })
+    h.has("Needs your answer: Run x")
+    h.has("### Permission Required\nRun x")
+    permission.respond(g, "allow_once")
+    assert_true(answered and answered.optionId == "y" and #g.pending_permissions == 0, "permission should be answered")
+    h.lacks("Run x")
+
+    h.done("mock_claude", "All fixed.")
+    assert_true(h.text():find("## mock_claude\nDone in 0s · %[log%]%b()\n\nAll fixed%.\n") ~= nil, h.text())
+    h.lacks("Let me look")
+    assert_true(g.messages[2].text == "All fixed.", "others get the final output only: " .. g.messages[2].text)
+
+    -- The link names a real buffer, and <CR> and gf open it at the task.
+    local url = h.text():match("%[log%]%((.-)%)")
+    for _, key in ipairs({ "<CR>", "gf" }) do
+      vim.api.nvim_set_current_buf(h.v.buf)
+      vim.fn.search("^Done in", "w")
+      vim.api.nvim_feedkeys(vim.keycode(key), "x", false)
+      local log = vim.api.nvim_get_current_buf()
+      assert_true(vim.api.nvim_buf_get_name(log) == url, key .. " should open " .. url)
+      local text = buf_text(log)
+      for _, part in ipairs({ "SECRET", "Let me look.", "[completed] Read", "Run x", "All fixed." }) do
+        assert_true(text:find(part, 1, true) ~= nil, "log should have " .. part .. ": " .. text)
+      end
+      assert_true(not text:find("needs_reply", 1, true), "the log shows the user's message, not the whole prompt")
+      assert_true(vim.api.nvim_get_current_line() == "## You", vim.api.nvim_get_current_line())
+    end
+
+    -- A log follows its session, and what is typed there goes through the group.
+    local log = require("buffer-chat.view").get(vim.api.nvim_get_current_buf())
+    log:append_prompt_text("and now the tests")
+    log:submit()
+    h.wait_prompt("mock_claude", 2)
+    assert_true(g.messages[3].text == "@mock_claude and now the tests", g.messages[3].text)
+    claude:_on_event({ type = "assistant_delta", text = "live text" })
+    wait_for(function() return buf_text(log.buf):find("live text", 1, true) end, 1000, "log is live")
+    log:clear()
+    assert_true(log.session == claude and #g.messages == 3, "clear in a log should do nothing")
+
+    -- Closing a log does not stop the agent; the link opens it again.
+    vim.api.nvim_buf_delete(log.buf, { force = true })
+    assert_true(claude:is_busy(), "agent should go on")
+    vim.api.nvim_set_current_buf(h.v.buf)
+    h.v:render_now()
+    vim.fn.search("^Writing", "w")
+    assert_true(h.v:open_log_at_cursor() and buf_text(0):find("live text", 1, true) ~= nil, "log should reopen")
+
+    -- A failure is explained in the status line.
+    h.finish.mock_claude({ message = "boom" }, nil)
+    vim.wait(30)
+    h.has("Failed: Prompt failed: boom")
+  end)
+end)
+
+run_test("group chat: tasks wait for other agents", function()
+  with_group(function(h)
+    local g, parse = h.g, h.group.parse_mentions
+    local _, after = parse("@mock_claude fix, @mock_codex after:mock_claude,@mock_agy review")
+    assert_true(vim.deep_equal(after, { mock_claude = {}, mock_codex = { "mock_claude", "mock_agy" } }), vim.inspect(after))
+    local names
+    names, after = parse("after:mock_agy @mock_claude @mock_codex go hereafter:mock_claude")
+    assert_true(#names == 2 and vim.deep_equal(after, { mock_claude = { "mock_agy" }, mock_codex = { "mock_agy" } }), vim.inspect(after))
+
+    -- The user names the dependency.
+    h.say("@mock_claude fix, @mock_codex after:mock_claude review")
+    h.wait_prompt("mock_claude", 1)
+    h.has("## mock_codex\nWaiting for mock_claude\n")
+    assert_true(h.prompts.mock_claude[1]:find("- mock_codex (waiting for you to finish)", 1, true) ~= nil, h.prompts.mock_claude[1])
+    assert_true(not h.prompts.mock_claude[1]:find("WAIT_FOR", 1, true), "waiting back would never end")
+    -- Unrelated work does not have to wait, and leaves the waiting task alone.
+    h.say("@mock_codex what time is it?")
+    local p = h.wait_prompt("mock_codex", 1)
+    assert_true(p:find('later="true">\n@mock_claude fix', 1, true) ~= nil, p)
+    h.done("mock_codex", "noon")
+    assert_true(#h.prompts.mock_codex == 1, "still waiting")
+    h.done("mock_claude", "FIXED")
+    p = h.wait_prompt("mock_codex", 2)
+    assert_true(p:find('needs_reply="true">\n@mock_claude fix', 1, true) and p:find(">\nFIXED\n", 1, true), p)
+    h.done("mock_codex", "looks good")
+
+    -- The agent decides to wait, and its status line is reused.
+    h.say("@mock_claude refactor")
+    h.wait_prompt("mock_claude", 2)
+    h.say("@mock_codex document the refactoring")
+    p = h.wait_prompt("mock_codex", 3)
+    assert_true(p:find("- mock_claude (in progress): @mock_claude refactor", 1, true) and p:find("WAIT_FOR: name", 1, true), p)
+    local items = #g._items
+    h.done("mock_codex", "I need the result.\nWAIT_FOR: mock_claude")
+    assert_true(h.text():find("## mock_codex\nWaiting for mock_claude · [log]", 1, true) ~= nil and #g._items == items, h.text())
+    assert_true(not vim.iter(g.messages):any(function(m) return m.text:find("WAIT_FOR", 1, true) end), "waiting is not an answer")
+    h.done("mock_claude", "REFACTORED")
+    p = h.wait_prompt("mock_codex", 4)
+    assert_true(p:find(">\nREFACTORED\n", 1, true) and p:find('needs_reply="true">\n@mock_codex document', 1, true), p)
+    h.done("mock_codex", "WAIT_FOR: mock_claude")
+    assert_true(not g:is_busy(), "there is nothing left to wait for")
+
+    -- Circles are refused, and work is not built on something that failed.
+    h.v:clear_prompt()
+    h.say("@mock_claude after:mock_codex a @mock_codex after:mock_claude b")
+    assert_true(not g:is_busy() and h.v:get_prompt_text():find("after:", 1, true), "a circle should not be sent")
+    h.say("@mock_claude x @mock_codex after:mock_claude y")
+    h.wait_prompt("mock_claude", 3)
+    h.finish.mock_claude({ message = "boom" }, nil)
+    vim.wait(30)
+    h.has("Not run: mock_claude did not finish.")
+    assert_true(#h.prompts.mock_codex == 4 and not g:is_busy(), "dependent task should not run")
+  end)
+end)
+
+run_test("group chat: a busy provider takes new tasks in another session", function()
+  with_group(function(h)
+    local g = h.g
+    local names, after = h.group.parse_mentions("@mock_claude#2 a @mock_claude#123 b @mock_claude#2x c after:mock_claude#1")
+    assert_true(vim.deep_equal(names, { "mock_claude#2", "mock_claude" }), vim.inspect(names))
+    assert_true(vim.deep_equal(after.mock_claude, { "mock_claude#1" }), vim.inspect(after))
+
+    h.say("@mock_claude first")
+    h.wait_prompt("mock_claude", 1)
+    h.say("@mock_claude second")
+    local p = h.wait_prompt("mock_claude#2", 1)
+    assert_true(p:find('You are "mock_claude#2"', 1, true) and p:find("- mock_claude (in progress): @mock_claude first", 1, true), p)
+    assert_true(p:find('needs_reply="true">\n@mock_claude second', 1, true) and not p:find('later="true">', 1, true), p)
+    h.has("## mock_claude#2\nThinking... · [log](buffer-chat://mock_claude-2/")
+
+    -- after: its own name queues instead, for all its sessions, and does not hold up others.
+    h.say("@mock_claude after:mock_claude#1 third")
+    h.say("@mock_codex after:mock_claude check")
+    h.has("Waiting for mock_claude, mock_claude#2")
+    assert_true(not g.members["mock_claude#3"], "third should wait")
+
+    -- The log of a busy session queues for that session.
+    local log = h.v._logs[g.members["mock_claude#2"]]
+    log:append_prompt_text("more")
+    log:submit()
+    assert_true(g.messages[#g.messages].text == "@mock_claude#2 more", g.messages[#g.messages].text)
+    assert_true(g:mention_of(g.members.mock_claude) == "@mock_claude#1", "busy first session")
+    h.has("## mock_claude#2\nQueued")
+
+    -- Sessions finish independently and see each other's output.
+    h.done("mock_claude#2", "SECOND")
+    p = h.wait_prompt("mock_claude#2", 2)
+    assert_true(p:find("@mock_claude#2 more", 1, true) and not p:find("SECOND", 1, true), p)
+    assert_true(#h.prompts.mock_claude == 1, "first is still running")
+    h.done("mock_claude", "FIRST")
+    p = h.wait_prompt("mock_claude", 2)
+    assert_true(p:find('<message from="mock_claude#2"[^\n]*>\nSECOND') ~= nil and p:find("after:mock_claude#1 third", 1, true), p)
+    assert_true(not h.prompts.mock_codex, "check waits for every session")
+    h.done("mock_claude#2", "MORE")
+    h.done("mock_claude", "THIRD")
+    p = h.wait_prompt("mock_codex", 1)
+    assert_true(p:find("FIRST", 1, true) and p:find("MORE", 1, true), p)
+    h.done("mock_codex", "ok")
+
+    -- Idle sessions are reused, and a session that waits for another agent is not taken.
+    h.say("@mock_codex work")
+    h.wait_prompt("mock_codex", 2)
+    h.say("@mock_claude depends")
+    h.wait_prompt("mock_claude", 3)
+    h.done("mock_claude", "WAIT_FOR: mock_codex")
+    h.say("@mock_claude other")
+    h.wait_prompt("mock_claude#2", 3)
+    h.done("mock_codex", "WORKED")
+    p = h.wait_prompt("mock_claude", 4)
+    assert_true(p:find("WORKED", 1, true) ~= nil, p)
+    h.done("mock_claude", "a")
+    h.done("mock_claude#2", "b")
+    assert_true(not g:is_busy() and vim.tbl_count(g.members) == 3, "sessions should be reused")
+
+    local items
+    require("buffer-chat.completion").get_completions(g, "@mock_c", 0, 7, function(res) items = res.items end)
+    wait_for(function() return items end, 5000, "completion")
+    assert_true(vim.iter(items):any(function(i) return i.label == "@mock_claude#2" end), "sessions should be completed")
+  end)
+end)
+
 print(string.format("\nSummary: %d passed, %d failed", passed, failed))
 if failed > 0 then
   vim.cmd("cq 1")

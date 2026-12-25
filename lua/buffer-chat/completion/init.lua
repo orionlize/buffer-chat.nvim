@@ -45,6 +45,9 @@ local BUILTIN_COMMANDS = {
     { name = "status", description = "Show session status", scope = "builtin", source = "builtin" },
     { name = "todos", description = "List current todo items", scope = "builtin", source = "builtin" },
   },
+  group = {
+    { name = "clear", description = "Delete all group messages and end the agents' sessions", scope = "builtin", source = "builtin" },
+  },
   codex = {
     { name = "model", description = "Switch model (opens BufferChatConfig model list)", scope = "builtin", source = "builtin" },
     { name = "effort", description = "Switch reasoning effort (opens BufferChatConfig effort list)", scope = "builtin", source = "builtin" },
@@ -997,6 +1000,40 @@ local function build_file_items(entries, cwd, trigger, row0, col0)
   return items
 end
 
+---@param group buffer_chat.Group
+---@param trigger buffer_chat.CompletionTrigger
+---@param row0 integer
+---@param col0 integer
+---@return table[]
+local function build_mention_items(group, trigger, row0, col0)
+  local items = {}
+  local names = config.provider_names()
+  for name in pairs(group.members) do
+    if not vim.tbl_contains(names, name) then
+      names[#names + 1] = name
+    end
+  end
+  for _, name in ipairs(names) do
+    local label = "@" .. name
+    items[#items + 1] = {
+      label = label,
+      filterText = label,
+      kind = get_kinds().Function,
+      detail = group.members[name] and ("provider, " .. group.members[name].state) or "provider",
+      sortText = "!" .. name,
+      score_offset = 100,
+      textEdit = {
+        newText = label .. " ",
+        range = {
+          start = { line = row0, character = trigger.start_col0 },
+          ["end"] = { line = row0, character = col0 },
+        },
+      },
+    }
+  end
+  return items
+end
+
 ---@param cwd string
 ---@param query string
 ---@param cb fun(entries: buffer_chat.FileEntry[], truncated: boolean)
@@ -1114,6 +1151,9 @@ function M.get_completions(session, line, row0, col0, callback)
       end
       done = true
       local items = build_file_items(entries, cwd, trigger, row0, col0)
+      if session.is_group then
+        vim.list_extend(items, build_mention_items(session, trigger, row0, col0))
+      end
       callback({
         is_incomplete_forward = truncated,
         is_incomplete_backward = truncated,

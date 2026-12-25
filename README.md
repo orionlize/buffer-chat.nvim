@@ -76,12 +76,37 @@ opts = {
 - `:BufferChatConfig` — Switch CLI config options (mode, model, effort, etc.)
 - `:BufferChatHandoff [provider] <goal>` — Continue in a new chat without compaction. The current agent drafts a prompt for the goal; the draft lands in the new chat's prompt area for you to edit and send. Without a provider, the current one is used.
 - `:BufferChatReview [provider] [focus]` — Have another provider check the last answer and any uncommitted changes. The review starts immediately in a new chat (see below).
+- `:BufferChatGroup` — Open the group chat of the current directory (see below)
 - `:BufferChatNext` — Go to another chat that needs an answer, or that finished while it was not visible
 - `:BufferChatFiles` — List the files edited in a turn in the quickfix window
 - `:[range]BufferChatQuote` — Quote transcript lines in the prompt with a comment
 - `:[range]BufferChatRef` — Insert `@path` or `@path:L1-L2` into the active chat prompt
 - `:BufferChatLog` — Open the CLI debug trace log (when `log_file` is configured)
 - `:checkhealth buffer-chat`
+
+### Group chat
+
+`:BufferChatGroup` opens one chat that you share with all configured providers. There is one per working directory.
+
+- `@claude fix the test` gives that provider a task. Mention several to have them work at the same time, in the same directory.
+- A message without a mention is kept as a note. No provider is started.
+- Each task has one status line that is updated in place: current step, tool or wait, then the result. When the task is over, the provider's final output (what it wrote after its last tool call) appears below it. Open permission requests and questions are also shown until you answer them.
+- Everything else is in the provider's log, a separate buffer with the full session. Press `<CR>` or `gf` on the status line to open it, `<C-o>` to go back. The `[log](buffer-chat://...)` link is the name of that buffer, so `:edit` works too. A prompt sent from a log is posted to the group for that session, and queued if it is busy; `<C-c>` there cancels only that session.
+- A provider gets every group message it has not read yet: your notes, your messages to others, and the other providers' final outputs. If that is too long, older messages are left out and it is given the path of the full log.
+- Mentioning a provider that is still working starts another session of it, which takes the task right away. It is named `claude#2` (then `claude#3`, ...), has its own log and context, and reads the group messages like any other provider. Idle sessions are reused, lowest number first.
+- `@claude#2` gives the task to that session, for example to follow up on its work; `@claude#1` is the first one. If the session is busy, the task is queued. You can also use numbers to start several at once: `@claude#1 write the docs, @claude#2 write the tests`. Each session is a separate CLI process, and all of them edit the same directory.
+- Only your mentions count. Providers cannot call each other.
+- Mentions in quoted lines (`> `) and paths such as `@claude/file.lua` do not count.
+- `/clear` deletes all messages and ends the providers' sessions, so they forget the chat too. This cannot be undone.
+
+Tasks can wait for each other:
+
+- `@claude fix the bug, @codex after:claude review the fix` starts `codex` when `claude` is done, with its output in the prompt. `after:` belongs to the mention before it (or to all mentions, if it comes first) and takes several names: `after:claude,agy`. It covers all tasks those providers have at that moment, in all their sessions; `after:claude#2` covers one session.
+- `@claude after:claude now add tests` waits for `claude`'s own earlier tasks and continues in the same session, instead of starting another one.
+- When a provider starts, it is told what the others are working on. It can decide to wait for them; it is then given its task again with their output. Providers that are already running are not told about tasks added later.
+- If a task fails or is cancelled, tasks waiting for it are not run.
+
+Messages are saved in `stdpath("state")/buffer-chat/groups/` and come back when you reopen the group. The logs do not; the providers start new sessions and read the saved messages. `<C-c>` in the group cancels all running turns and drops queued tasks. Options such as model and mode come from `opts.providers`, and can be changed with `:BufferChatConfig` in a provider's log; handoff and review are not available here.
 
 ### Sending while a turn is running
 
@@ -115,7 +140,7 @@ Without a provider argument, `:BufferChatReview` uses `opts.review_provider` (de
 | --- | --- | --- |
 | `/` | `claude`, `agy`, `codex` | Dynamic CLI commands & skills (`claude` `initialize` `commands` + `system.init` `slash_commands`/`skills`; `agy` `available_commands_update` + `.agents/skills`, `~/.gemini/config/skills`, `~/.agents/skills`, builtin skills; `claude` `.claude/commands` & `.claude/skills` fallback; `codex` `~/.codex/prompts` if present) |
 | `$` | `codex` | Native Codex skills from `skills/list` (auto-refreshed on `skills/changed`, with disk fallback). Referencing `$skill` on submit also attaches structured `{ type = "skill", name, path }` entries to `turn/start`. |
-| `@` | all | Workspace files & directories relative to session `cwd` (via `fd` / `rg` / `git` / Lua fallback), with currently open buffers prioritized |
+| `@` | all | Providers (group chat only); workspace files & directories relative to session `cwd` (via `fd` / `rg` / `git` / Lua fallback), with currently open buffers prioritized |
 
 Optional explicit `blink.cmp` configuration (not required when auto-registration is enabled):
 

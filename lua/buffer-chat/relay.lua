@@ -97,6 +97,10 @@ local function idle_source()
     util.notify("not in a buffer-chat buffer", vim.log.levels.WARN)
     return nil
   end
+  if source.session.is_group or source.session.group then
+    util.notify("not available in a group chat; mention a provider with @ instead", vim.log.levels.WARN)
+    return nil
+  end
   if source.session:is_busy() then
     util.notify("wait for the current turn to finish first", vim.log.levels.WARN)
     return nil

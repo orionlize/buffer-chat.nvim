@@ -1,6 +1,7 @@
 local changes = require("buffer-chat.changes")
 local completion_blink = require("buffer-chat.completion.blink")
 local config = require("buffer-chat.config")
+local group_mod = require("buffer-chat.group")
 local permission = require("buffer-chat.permission")
 local providers = require("buffer-chat.providers")
 local render = require("buffer-chat.render")
@@ -21,7 +22,10 @@ local view_seq = 0
 
 ---@class buffer_chat.View
 ---@field buf integer
----@field session buffer_chat.Session
+---@field session buffer_chat.Session|buffer_chat.Group
+---@field private _group? boolean
+---@field private _logs table<buffer_chat.Session, buffer_chat.View> group chat: views of the agents' sessions
+---@field private _log_of? buffer_chat.View the group chat whose agent this view shows
 ---@field private _provider_name string
 ---@field private _resolved table
 ---@field private _cwd? string
@@ -61,7 +65,7 @@ function M.current_or_last()
     return views_by_buf[last_buf]
   end
   for buf, view in pairs(views_by_buf) do
-    if vim.api.nvim_buf_is_valid(buf) then
+    if vim.api.nvim_buf_is_valid(buf) and not view._log_of then
       return view
     end
   end
@@ -74,7 +78,7 @@ function M.goto_waiting()
   local cur = vim.api.nvim_get_current_buf()
   local target, target_rank
   for buf, view in pairs(views_by_buf) do
-    if buf ~= cur and vim.api.nvim_buf_is_valid(buf) then
+    if buf ~= cur and not view._log_of and vim.api.nvim_buf_is_valid(buf) then
       local rank = #view.session.pending_permissions > 0 and 0 or (view._unseen and 1 or nil)
       if rank and (not target or rank < target_rank or (rank == target_rank and buf < target)) then
         target, target_rank = buf, rank
@@ -123,6 +127,91 @@ function M.find_running(provider_name, preferred_buf)
   return nil
 end
 
+---Set up a chat buffer without showing it.
+---@param buf integer
+---@param buf_name string
+---@param fields table initial fields of the view
+---@param warm_client? table
+---@return buffer_chat.View
+local function attach_view(buf, buf_name, fields, warm_client)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "markdown"
+  vim.bo[buf].modifiable = true
+  vim.b[buf].buffer_chat = true
+
+  pcall(vim.api.nvim_buf_set_name, buf, buf_name)
+
+  local self = setmetatable({
+    buf = buf,
+    session = nil,
+    _sep_mark = nil,
+    _protected_end_row = 4,
+    _last_prompt_lines = { "" },
+    _internal_edit = 0,
+    _restore_pending = false,
+    _restore_snap = false,
+    _ranges = {},
+    _anim_targets = {},
+    _anim_frame = 0,
+    _anim_timer = nil,
+    _anim_running = false,
+    _timer = nil,
+    _dirty = false,
+    _closed = false,
+    _logs = {},
+  }, View)
+  for key, value in pairs(fields) do
+    self[key] = value
+  end
+
+  self.session = self:_create_session(warm_client)
+  views_by_buf[buf] = self
+
+  -- Initialize empty structure before switching window in
+  self:_init_buffer()
+  self:_setup_keymaps()
+  self:_setup_commands()
+  self:_setup_autocmds()
+  self:_setup_buf_guard()
+  return self
+end
+
+---@param buf integer
+local function show_buf(buf)
+  vim.api.nvim_set_current_buf(buf)
+  local win = vim.api.nvim_get_current_win()
+  vim.wo[win].wrap = true
+  vim.wo[win].linebreak = true
+end
+
+---@param buf? integer buffer to use instead of a new one
+---@param name string shown in the buffer name
+---@param fields table initial fields of the view
+---@param opts { load_session_id?: string, warm_client?: table }
+---@return buffer_chat.View
+local function create_view(buf, name, fields, opts)
+  view_seq = view_seq + 1
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    buf = vim.api.nvim_create_buf(true, true)
+  end
+  local self = attach_view(buf, string.format("buffer-chat://%s/%d", name, view_seq), fields, opts.warm_client)
+  last_buf = buf
+  show_buf(buf)
+
+  self:render_now()
+  if self._initial_prompt then
+    self:append_prompt_text(self._initial_prompt)
+    self._initial_prompt = self:get_prompt_text()
+  end
+  self:focus_prompt(false)
+  completion_blink.register()
+
+  self.session:start(opts.load_session_id)
+  return self
+end
+
 ---@param opts? { provider?: string, cwd?: string, load_session_id?: string, buf?: integer, warm_client?: table, overrides?: table, initial_prompt?: string }
 ---@return buffer_chat.View?
 function M.open(opts)
@@ -137,6 +226,9 @@ function M.open(opts)
   end
 
   local buf = opts.buf
+  if buf and views_by_buf[buf] and (views_by_buf[buf]._group or views_by_buf[buf]._log_of) then
+    buf = nil
+  end
   if buf and vim.api.nvim_buf_is_valid(buf) and views_by_buf[buf] then
     local existing = views_by_buf[buf]
     if existing:load_session(opts) then
@@ -166,72 +258,33 @@ function M.open(opts)
     return nil
   end
 
-  view_seq = view_seq + 1
-  if not buf or not vim.api.nvim_buf_is_valid(buf) then
-    buf = vim.api.nvim_create_buf(true, true)
-  end
-
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "hide"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].filetype = "markdown"
-  vim.bo[buf].modifiable = true
-  vim.b[buf].buffer_chat = true
-
-  local buf_name = string.format("buffer-chat://%s/%d", provider_name, view_seq)
-  pcall(vim.api.nvim_buf_set_name, buf, buf_name)
-
-  local self = setmetatable({
-    buf = buf,
-    session = nil,
+  return create_view(buf, provider_name, {
     _provider_name = provider_name,
     _resolved = resolved,
     _cwd = opts.cwd or resolved.cwd,
     _auth_hint = resolved.auth_hint,
-    _sep_mark = nil,
-    _protected_end_row = 4,
-    _last_prompt_lines = { "" },
-    _internal_edit = 0,
-    _restore_pending = false,
-    _restore_snap = false,
-    _ranges = {},
-    _anim_targets = {},
-    _anim_frame = 0,
-    _anim_timer = nil,
-    _anim_running = false,
-    _timer = nil,
-    _dirty = false,
-    _closed = false,
     _initial_prompt = opts.initial_prompt,
-  }, View)
+  }, opts)
+end
 
-  self.session = self:_create_session(opts.warm_client)
-
-  views_by_buf[buf] = self
-  last_buf = buf
-
-  -- Initialize empty structure before switching window in
-  self:_init_buffer()
-  self:_setup_keymaps()
-  self:_setup_commands()
-  self:_setup_autocmds()
-  self:_setup_buf_guard()
-
-  vim.api.nvim_set_current_buf(buf)
-  local win = vim.api.nvim_get_current_win()
-  vim.wo[win].wrap = true
-  vim.wo[win].linebreak = true
-
-  self:render_now()
-  if self._initial_prompt then
-    self:append_prompt_text(self._initial_prompt)
-    self._initial_prompt = self:get_prompt_text()
+---Open the group chat of a directory. There is one per directory; it keeps its messages across restarts.
+---@param opts? { cwd?: string }
+---@return buffer_chat.View
+function M.open_group(opts)
+  render.setup_highlights()
+  local cwd = vim.fs.normalize(opts and opts.cwd or vim.fn.getcwd())
+  for buf, view in pairs(views_by_buf) do
+    if view._group and view._cwd == cwd and vim.api.nvim_buf_is_valid(buf) then
+      local win = vim.fn.bufwinid(buf)
+      if win ~= -1 then
+        vim.api.nvim_set_current_win(win)
+      else
+        vim.api.nvim_set_current_buf(buf)
+      end
+      return view
+    end
   end
-  self:focus_prompt(false)
-  completion_blink.register()
-
-  self.session:start(opts.load_session_id)
-  return self
+  return create_view(nil, "group", { _group = true, _provider_name = "group", _cwd = cwd }, {})
 end
 
 ---Send the prompt given to open() once the CLI is ready, unless the user edited it meanwhile.
@@ -304,39 +357,128 @@ function View:_notify_turn_end()
   local title = self.session.title and (" (" .. self.session.title .. ")") or ""
   local what = outcome == "failed" and " failed" or " finished"
   util.notify(
-    self.session.provider_name .. title .. what .. ", :BufferChatNext to open it",
+    (self.session.last_speaker or self.session.provider_name) .. title .. what .. ", :BufferChatNext to open it",
     outcome == "failed" and vim.log.levels.ERROR or vim.log.levels.INFO
   )
+end
+
+---@param reason string
+function View:_on_session_change(reason)
+  if reason == "commands" or reason == "skills" then
+    return
+  end
+  if reason == "stream" or reason == "tool_stream" then
+    self:schedule_render()
+  elseif reason == "toggle" then
+    self:render_now(nil, false, true)
+  else
+    self:render_now()
+    if reason == "permission" then
+      self:_maybe_auto_prompt()
+    elseif reason == "turn_end" and not self._log_of then
+      self:_notify_turn_end()
+    elseif reason == "ready" then
+      self:_send_initial_prompt()
+    end
+  end
+end
+
+---Create the buffer that shows the session of a group member.
+---@param member buffer_chat.Session
+---@return buffer_chat.View
+function View:_create_log(member)
+  if not member.log_url then
+    view_seq = view_seq + 1
+    member.log_url = string.format("buffer-chat://%s/%d", (member.group_name:gsub("[^%w_.-]", "-")), view_seq)
+  end
+  local log = attach_view(vim.api.nvim_create_buf(false, true), member.log_url, {
+    session = member,
+    _provider_name = member.provider_name,
+    _cwd = member.cwd,
+    _log_of = self,
+  })
+  self._logs[member] = log
+  return log
+end
+
+---Delete the buffers of all member sessions.
+function View:_delete_logs()
+  local logs = self._logs
+  self._logs = {}
+  -- Deferred: buffers cannot always be deleted while another one is being wiped out.
+  vim.schedule(function()
+    for _, log in pairs(logs) do
+      if vim.api.nvim_buf_is_valid(log.buf) then
+        pcall(vim.api.nvim_buf_delete, log.buf, { force = true })
+      end
+    end
+  end)
+end
+
+---In a group chat, open the log of the agent whose name or status line is at the cursor.
+---@return boolean
+function View:open_log_at_cursor()
+  if not self._group then
+    return false
+  end
+  local row = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local task = nil
+  for _, r in ipairs(self._ranges) do
+    local owner = self.session.turn_of[r.block_id]
+    if owner and owner.id == r.block_id and (row == r.anchor_row or row == r.anchor_row - 1) then
+      task = owner
+    end
+  end
+  if not task then
+    return false
+  end
+  if not task.member then
+    util.notify("no log: this task did not run since the group chat was opened", vim.log.levels.INFO)
+    return true
+  end
+  local log = self._logs[task.member]
+  if not log or log._closed or not vim.api.nvim_buf_is_valid(log.buf) then
+    log = self:_create_log(task.member)
+  end
+  show_buf(log.buf)
+  log:render_now()
+  log:focus_prompt(false)
+  if task.state ~= "running" then
+    for _, r in ipairs(log._ranges) do
+      if r.block_id == task.first_id then
+        vim.api.nvim_win_set_cursor(0, { r.anchor_row + 1, 0 })
+        vim.cmd("normal! zt")
+        log:_sync_modifiable()
+        break
+      end
+    end
+  end
+  return true
 end
 
 ---@param warm_client? table
 ---@return buffer_chat.Session
 function View:_create_session(warm_client)
+  if self._log_of then
+    return self.session
+  end
   local session
-  session = session_mod.new(self._provider_name, self._resolved, {
+  local callbacks = {
     cwd = self._cwd,
     auth_hint = self._auth_hint,
     warm_client = warm_client,
+    on_member = function(member)
+      self:_create_log(member)
+    end,
+    on_member_change = function(member, reason)
+      local log = self._logs[member]
+      if log and not log._closed then
+        log:_on_session_change(reason)
+      end
+    end,
     on_change = function(reason)
-      if self._closed or self.session ~= session then
-        return
-      end
-      if reason == "commands" or reason == "skills" then
-        return
-      end
-      if reason == "stream" or reason == "tool_stream" then
-        self:schedule_render()
-      elseif reason == "toggle" then
-        self:render_now(nil, false, true)
-      else
-        self:render_now()
-        if reason == "permission" then
-          self:_maybe_auto_prompt()
-        elseif reason == "turn_end" then
-          self:_notify_turn_end()
-        elseif reason == "ready" then
-          self:_send_initial_prompt()
-        end
+      if not self._closed and self.session == session then
+        self:_on_session_change(reason)
       end
     end,
     on_permission = function(blk)
@@ -344,7 +486,10 @@ function View:_create_session(warm_client)
         return
       end
       local cur_buf = vim.api.nvim_get_current_buf()
-      if cur_buf ~= self.buf then
+      local cur_view = views_by_buf[cur_buf]
+      if cur_view and cur_view._log_of == self and vim.tbl_contains(cur_view.session.pending_permissions, blk) then
+        cur_view:_maybe_auto_prompt()
+      elseif cur_buf ~= self.buf then
         local tc = blk.tool_call or {}
         local title = tostring(tc.title or tc.name or "tool action")
         local kind_label = blk.is_question and "question" or "permission"
@@ -353,7 +498,8 @@ function View:_create_session(warm_client)
         self:_maybe_auto_prompt()
       end
     end,
-  })
+  }
+  session = self._group and group_mod.new(callbacks) or session_mod.new(self._provider_name, self._resolved, callbacks)
   return session
 end
 
@@ -368,7 +514,7 @@ function View:load_session(opts)
       opts.warm_client = nil
     end
   end
-  if self._closed then
+  if self._closed or self._log_of then
     discard_warm()
     return false
   end
@@ -428,9 +574,19 @@ function View:load_session(opts)
 end
 
 ---Start a fresh CLI session and clear the chat transcript in the Neovim buffer.
+---In a group chat this also deletes the saved messages and ends all agent sessions.
 function View:clear()
   if self._closed then
     return
+  end
+  if self._log_of then
+    util.notify("use /clear in the group chat; it ends all agents' sessions", vim.log.levels.WARN)
+    return
+  end
+  if self._group then
+    self.session:close()
+    self.session:erase()
+    self:_delete_logs()
   end
   self._initial_prompt = nil
   if self._timer then
@@ -724,6 +880,12 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
       self._timer:stop()
     end)
   end
+  if self._log_of and #vim.fn.win_findbuf(self.buf) == 0 then
+    -- Rendered when it is shown.
+    self:_stop_anim_timer(false)
+    self._dirty = false
+    return
+  end
   self:_stop_anim_timer(false)
   self._anim_targets = {}
   self._dirty = false
@@ -982,9 +1144,9 @@ local function is_jump_target(target, blk)
   if target == "prompt" then
     return blk.kind == "user"
   elseif target == "change" then
-    return blk.kind == "changes" or blk.changes ~= nil or (blk.kind == "tool_call" and blk.tool_kind == "edit")
+    return blk.files ~= nil or blk.changes ~= nil or (blk.kind == "tool_call" and blk.tool_kind == "edit")
   end
-  return (blk.kind == "tool_call" and blk.status == "failed") or (blk.kind == "notice" and blk.level == "error")
+  return (blk.kind == "tool_call" and blk.status == "failed") or ((blk.kind == "notice" or blk.kind == "status") and blk.level == "error")
 end
 
 ---@param target "prompt"|"change"|"error"
@@ -1034,7 +1196,7 @@ function View:open_changed_files()
   end
   local target = nil
   for _, blk in ipairs(self.session.blocks) do
-    if blk.kind == "changes" then
+    if blk.files then
       target = blk
       if blk.id == at_cursor then
         break
@@ -1222,7 +1384,13 @@ function View:submit()
     return
   end
   local ok, err
-  if self.session:is_busy() then
+  if self._log_of then
+    -- Everything an agent is asked goes through the group, so that the others can see it.
+    ok, err = trimmed ~= "", "message is empty"
+    if ok then
+      ok, err = self._log_of.session:send_prompt(self._log_of.session:mention_of(self.session) .. " " .. trimmed)
+    end
+  elseif self.session:is_busy() then
     ok, err = self.session:steer(text)
   else
     ok, err = self.session:send_prompt(text)
@@ -1374,7 +1542,11 @@ end
 function View:select_config(target)
   local opts = self:_build_config_options()
   if #opts == 0 then
-    util.notify("no config options exposed by provider", vim.log.levels.INFO)
+    util.notify(
+      self._group and "a group chat has no options; providers use their configuration and last model"
+        or "no config options exposed by provider",
+      vim.log.levels.INFO
+    )
     return
   end
   if target and target ~= "" then
@@ -1412,10 +1584,18 @@ function View:_setup_keymaps()
   map("n", km.send, function()
     if self:is_cursor_in_prompt() then
       self:submit()
-    elseif not self:toggle_block_at_cursor() then
+    elseif not self:open_log_at_cursor() and not self:toggle_block_at_cursor() then
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "n", false)
     end
   end, "send prompt or toggle block")
+
+  if self._group then
+    map("n", "gf", function()
+      if not self:open_log_at_cursor() then
+        vim.api.nvim_feedkeys("gf", "n", false)
+      end
+    end, "open the agent's log")
+  end
 
   map("i", km.send_insert, function()
     self:submit()
@@ -1523,6 +1703,15 @@ function View:_setup_autocmds()
       end
     end,
   })
+  if self._log_of then
+    vim.api.nvim_create_autocmd("BufWinEnter", {
+      group = group,
+      buffer = self.buf,
+      callback = function()
+        self:render_now()
+      end,
+    })
+  end
   vim.api.nvim_create_autocmd("InsertEnter", {
     group = group,
     buffer = self.buf,
@@ -1557,7 +1746,12 @@ function View:destroy()
     end)
     self._timer = nil
   end
-  self.session:stop()
+  if self._group then
+    self.session:close()
+    self:_delete_logs()
+  elseif not self._log_of then
+    self.session:stop()
+  end
 end
 
 return M
