@@ -46,7 +46,14 @@ local BUILTIN_COMMANDS = {
     { name = "todos", description = "List current todo items", scope = "builtin", source = "builtin" },
   },
   group = {
-    { name = "clear", description = "Delete all group messages and end the agents' sessions", scope = "builtin", source = "builtin" },
+    { name = "add", description = "Add an agent in a new topic, with or without a task", argument_hint = "provider[:name] [task]", scope = "builtin", source = "builtin" },
+    { name = "bots", description = "List the agents of this channel and what they are doing", scope = "builtin", source = "builtin" },
+    { name = "cancel", description = "Cancel the task of a topic, or all tasks", argument_hint = "@topic", scope = "builtin", source = "builtin" },
+    { name = "channel", description = "Open or create a channel, or list them", argument_hint = "[name]", scope = "builtin", source = "builtin" },
+    { name = "handoff", description = "Have an agent draft the first message of a new channel", argument_hint = "name goal", scope = "builtin", source = "builtin" },
+    { name = "recall", description = "Withdraw an answer or one of your messages, also from the agents' context", argument_hint = "[#r1]", scope = "builtin", source = "builtin" },
+    { name = "remove", description = "End the session of an agent and take it out of the channel", argument_hint = "@topic", scope = "builtin", source = "builtin" },
+    { name = "clear", description = "Archive the messages of this channel and give its agents new sessions", scope = "builtin", source = "builtin" },
   },
   codex = {
     { name = "model", description = "Switch model (opens BufferChatConfig model list)", scope = "builtin", source = "builtin" },
@@ -86,10 +93,12 @@ local function get_kinds()
   end)
   local cik = ok and types and types.CompletionItemKind or nil
   return {
-    Function = (cik and cik.Function) or 3,
+    -- No Function or Method: blink.cmp would add brackets after the name.
+    Keyword = (cik and cik.Keyword) or 14,
     Snippet = (cik and cik.Snippet) or 15,
     File = (cik and cik.File) or 17,
     Folder = (cik and cik.Folder) or 19,
+    Reference = (cik and cik.Reference) or 18,
   }
 end
 
@@ -589,6 +598,15 @@ function M.get_command_entries(session)
     out[#out + 1] = entry
   end
 
+  if session.group then
+    -- In the log of an agent, these go to the group.
+    for _, c in ipairs(M.get_builtin_commands("group")) do
+      if c.name == "add" or c.name == "bots" or c.name == "cancel" or c.name == "remove" or c.name == "recall" or c.name == "channel" or c.name == "handoff" then
+        add(c)
+      end
+    end
+  end
+
   for _, c in ipairs(session.commands or {}) do
     add({
       name = c.name,
@@ -933,7 +951,7 @@ local function build_command_or_skill_items(entries, trigger, row0, col0)
     local item = {
       label = label,
       filterText = label,
-      kind = entry.is_skill and kinds.Snippet or kinds.Function,
+      kind = entry.is_skill and kinds.Snippet or kinds.Keyword,
       detail = detail,
       sortText = ((not is_dollar and entry.is_skill) and "1_" or "0_") .. entry.name,
       textEdit = {
@@ -1007,25 +1025,266 @@ end
 ---@return table[]
 local function build_mention_items(group, trigger, row0, col0)
   local items = {}
-  local names = config.provider_names()
-  for name in pairs(group.members) do
-    if not vim.tbl_contains(names, name) then
-      names[#names + 1] = name
-    end
-  end
-  for _, name in ipairs(names) do
+  local function add(name, detail, description)
     local label = "@" .. name
     items[#items + 1] = {
       label = label,
       filterText = label,
-      kind = get_kinds().Function,
-      detail = group.members[name] and ("provider, " .. group.members[name].state) or "provider",
-      sortText = "!" .. name,
+      kind = get_kinds().Reference,
+      detail = detail,
+      labelDetails = { description = description },
+      sortText = string.format("!%04d", #items),
       score_offset = 100,
       textEdit = {
         newText = label .. " ",
         range = {
           start = { line = row0, character = trigger.start_col0 },
+          ["end"] = { line = row0, character = col0 },
+        },
+      },
+    }
+  end
+  local topics = group:topic_list()
+  if #topics > 1 and not vim.tbl_contains(config.provider_names(), "all") then
+    add("all", "every topic", "the same task for each")
+  end
+  for _, topic in ipairs(topics) do
+    add(topic.name, topic.provider .. ", " .. topic.state, topic.title)
+  end
+  return items
+end
+
+---Answers of a channel for the `#r1` that the cursor is in.
+---@param group buffer_chat.Group
+---@param line string
+---@param row0 integer
+---@param col0 integer
+---@return table[]? nil if there is no `#` at the cursor
+local function build_ref_items(group, line, row0, col0)
+  local before = line:sub(1, col0)
+  local start = before:match("()#r?%d*$")
+  if not start or before:match("^%s*>") or before:sub(start - 1, start - 1):match("[%w._%-@/#]") then
+    return nil
+  end
+  local items = {}
+  for i, answer in ipairs(group:answers(200)) do
+    local label = "#r" .. answer.id
+    items[i] = {
+      label = label,
+      filterText = label,
+      kind = get_kinds().Reference,
+      labelDetails = { description = answer.from .. ": " .. answer.title },
+      documentation = { kind = "markdown", value = answer.text },
+      sortText = string.format("!%04d", i),
+      textEdit = {
+        newText = label .. " ",
+        range = {
+          start = { line = row0, character = start - 1 },
+          ["end"] = { line = row0, character = col0 },
+        },
+      },
+    }
+  end
+  return items
+end
+
+---Providers for the `/add a,b` that the cursor is in.
+---@param line string
+---@param row0 integer
+---@param col0 integer
+---@return table[]? nil if the cursor is not in one
+local function build_add_items(line, row0, col0)
+  local list = line:sub(1, col0):match("^%s*/[aA][dD][dD]%s+(.*)$")
+  local word = list and list:match("[^%s,]*$")
+  local done = list and vim.trim(list:sub(1, #list - #word))
+  if not list or (done ~= "" and done:sub(-1) ~= ",") then
+    return nil
+  end
+  if word:find(":", 1, true) or word:find("：", 1, true) then
+    -- A name that the user makes up.
+    return {}
+  end
+  local at = vim.startswith(word, "@") and "@" or ""
+  local listed = vim.split(done:gsub("@", ""), "[%s,]+", { trimempty = true })
+  local names = config.provider_names()
+  for _, name in ipairs(listed) do
+    if not vim.tbl_contains(names, (name:gsub("：", ":"):gsub(":.*$", ""))) then
+      -- In the task, such as in an `after:` list.
+      return nil
+    end
+  end
+  if #names > 1 and not vim.tbl_contains(names, "all") and #listed == 0 then
+    names[#names + 1] = "all"
+  end
+  local items = {}
+  for i, name in ipairs(names) do
+    if not vim.tbl_contains(listed, name) then
+      items[#items + 1] = {
+        label = name,
+        filterText = at .. name,
+        kind = get_kinds().Reference,
+        labelDetails = { description = i > #config.provider_names() and "one of each" or "new topic" },
+        sortText = string.format("!%03d", i),
+        textEdit = {
+          newText = name,
+          range = {
+            start = { line = row0, character = col0 - #word },
+            ["end"] = { line = row0, character = col0 },
+          },
+        },
+      }
+    end
+  end
+  return items
+end
+
+---Topics to cancel or remove, if the cursor is in the names after `/cancel` or `/remove`.
+---@param group buffer_chat.Group
+---@param line string
+---@param row0 integer
+---@param col0 integer
+---@param around? { above: string[], below: string[] }
+---@return table[]? nil if the prompt is not one of these commands
+local function build_cancel_items(group, line, row0, col0, around)
+  local before = line:sub(1, col0)
+  local cmd, names = before:match("^%s*/(%a+)%s(.*)$")
+  cmd = cmd and cmd:lower()
+  if (cmd ~= "cancel" and cmd ~= "remove") or vim.trim(table.concat(around and around.above or {})) ~= "" then
+    return nil
+  end
+  local word = names:match("[^%s,]*$")
+  local at = (word == "" or vim.startswith(word, "@")) and "@" or ""
+  local items = {}
+  local function add(name, status, text)
+    items[#items + 1] = {
+      label = at .. name,
+      filterText = at .. name,
+      kind = get_kinds().Reference,
+      labelDetails = { description = status },
+      documentation = text and { kind = "plaintext", value = text } or nil,
+      sortText = string.format("!%03d", #items),
+      textEdit = {
+        newText = at .. name,
+        range = {
+          start = { line = row0, character = col0 - #word },
+          ["end"] = { line = row0, character = col0 },
+        },
+      },
+    }
+  end
+  local open = cmd == "cancel" and group:cancellable() or group:bots()
+  for _, entry in ipairs(open) do
+    add(entry.name, entry.status, entry.text or entry.title)
+  end
+  if #open > 0 and not vim.tbl_contains(config.provider_names(), "all") then
+    add("all", cmd == "cancel" and "every task" or "every agent")
+  end
+  return items
+end
+
+---Find the `after:a,b` that the cursor is in, by the rules that apply when the prompt is sent.
+---@param line string
+---@param col0 integer
+---@param names? string[] of providers and topics, longest first
+---@return { start_col0: integer, name_col0: integer, end_col0: integer, listed: string[], invalid: string[] }?
+function M.parse_after(line, col0, names)
+  local before = line:sub(1, col0)
+  if before:match("^%s*>") then
+    return nil
+  end
+  local start, list = before:match("^.*()after:([^%s:]*)$")
+  if not start or before:sub(start - 1, start - 1):match("[%w._%-@/]") then
+    return nil
+  end
+  local group = require("buffer-chat.group")
+  local done, at, current = list:match("^(.-)(@?)([%w._%-#]*)$")
+  local parsed = group.parse_after_list(done, names)
+  if (done ~= "" and done:sub(-1) ~= ",") or parsed.len ~= #done then
+    return nil
+  end
+  -- Replace the whole name that the cursor is in, but not a word that only happens to follow.
+  local rest = line:sub(col0 + 1)
+  local tail = rest:match(at == "" and current == "" and "^@?[%w._%-#]*" or "^[%w._%-#]*"):gsub("%.+$", "")
+  if current == "" and #group.parse_after_list(tail, names).names == 0 then
+    tail = ""
+  end
+  return {
+    start_col0 = start - 1,
+    name_col0 = col0 - #current,
+    end_col0 = col0 + #tail,
+    listed = parsed.names,
+    invalid = parsed.invalid,
+  }
+end
+
+---@param group buffer_chat.Group
+---@param own? string session that the prompt goes to
+---@param after { start_col0: integer, name_col0: integer, end_col0: integer, listed: string[], invalid: string[] }
+---@param line string
+---@param row0 integer
+---@param col0 integer
+---@param around? { above: string[], below: string[] } the other lines of the prompt
+---@return table[]
+local function build_after_items(group, own, after, line, row0, col0, around)
+  if #after.invalid > 0 then
+    -- The prompt would be refused.
+    return {}
+  end
+  around = around or { above = {}, below = {} }
+  local lines = vim.list_extend(vim.list_extend(vim.list_slice(around.above), { line }), around.below)
+  local masked = require("buffer-chat.group").mask_code(lines)[#around.above + 1]
+  if masked:sub(after.start_col0 + 1, after.start_col0 + 1) == "`" then
+    -- In code, where `after:` has no meaning.
+    return {}
+  end
+  local before = vim.list_extend(vim.list_slice(around.above), { line:sub(1, after.start_col0) })
+  local items = {}
+  for i, agent in ipairs(group:waitable_agents(table.concat(lines, "\n"), table.concat(before, "\n"), own)) do
+    if not vim.tbl_contains(after.listed, agent.name) then
+      items[#items + 1] = {
+        label = agent.name,
+        filterText = agent.name,
+        kind = get_kinds().Reference,
+        labelDetails = { description = agent.status },
+        documentation = #agent.tasks > 0 and { kind = "plaintext", value = table.concat(agent.tasks, "\n") } or nil,
+        sortText = string.format("!%03d", i),
+        textEdit = {
+          newText = agent.name,
+          range = {
+            start = { line = row0, character = after.name_col0 },
+            ["end"] = { line = row0, character = after.end_col0 },
+          },
+        },
+      }
+    end
+  end
+  return items
+end
+
+---The channels for a `/channel name` that the cursor is in.
+---@param group buffer_chat.Group
+---@param line string
+---@param row0 integer
+---@param col0 integer
+---@param around? { above: string[], below: string[] }
+---@return table[]? nil if the cursor is not in one
+local function build_channel_items(group, line, row0, col0, around)
+  local start = line:sub(1, col0):match("^%s*/channel%s+()%S*$")
+  if not start or vim.trim(table.concat(around and around.above or {})) ~= "" then
+    return nil
+  end
+  local items = {}
+  for i, channel in ipairs(require("buffer-chat.view").channels(group.cwd)) do
+    items[i] = {
+      label = channel.name,
+      filterText = line:sub(start, start) == "#" and ("#" .. channel.name) or channel.name,
+      kind = get_kinds().Reference,
+      labelDetails = { description = channel.name == group.channel and "this channel" or channel.status },
+      sortText = string.format("!%04d", i),
+      textEdit = {
+        newText = channel.name,
+        range = {
+          start = { line = row0, character = start - 1 },
           ["end"] = { line = row0, character = col0 },
         },
       },
@@ -1113,8 +1372,39 @@ end
 ---@param row0 integer
 ---@param col0 integer
 ---@param callback fun(response: { is_incomplete_forward: boolean, is_incomplete_backward: boolean, items: table[] })
+---@param around? { above: string[], below: string[] } the other lines of the prompt
 ---@return fun()?
-function M.get_completions(session, line, row0, col0, callback)
+function M.get_completions(session, line, row0, col0, callback, around)
+  local group = session and (session.is_group and session or session.group)
+  local channels = group and build_channel_items(group, line, row0, col0, around)
+  if channels then
+    callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = channels })
+    return nil
+  end
+  local add = group and build_add_items(line, row0, col0)
+  if add then
+    callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = add })
+    return nil
+  end
+  local cancel = group and build_cancel_items(group, line, row0, col0, around)
+  if cancel then
+    callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = cancel })
+    return nil
+  end
+  local after = group and M.parse_after(line, col0, require("buffer-chat.group").names_by_length(group:topic_names()))
+  if after then
+    callback({
+      is_incomplete_forward = false,
+      is_incomplete_backward = false,
+      items = build_after_items(group, session.group_name, after, line, row0, col0, around),
+    })
+    return nil
+  end
+  local refs = group and build_ref_items(group, line, row0, col0)
+  if refs then
+    callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = refs })
+    return nil
+  end
   local adapter = session and (session.adapter or session.provider_name) or nil
   local trigger = M.parse_trigger(line, col0, adapter)
   if not trigger then

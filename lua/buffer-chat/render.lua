@@ -9,6 +9,7 @@ M.SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "�
 M.TOOL_BAR_FRAMES = { "▪▫▫", "▫▪▫", "▫▫▪", "▫▪▫" }
 M.ANIM_INTERVAL_MS = 90
 local SHIMMER_STOPS = 5
+local AGENT_COLORS = 6
 local hl_autocmd_registered = false
 
 ---@class buffer_chat.Highlight
@@ -38,6 +39,7 @@ local hl_autocmd_registered = false
 ---@field col integer
 ---@field virt_text table[]
 ---@field virt_text_pos string
+---@field hl_mode? string
 ---@field priority? integer
 
 ---@param status? string
@@ -450,6 +452,16 @@ local function status_hl(status)
   return "BufferChatMuted"
 end
 
+---The avatar of a speaker, three cells wide like the "## " below it.
+---@param provider? string nil for the user
+---@return string
+local function avatar(provider)
+  local icons = config.options.avatars
+  local cfg = provider and config.options.providers[provider]
+  local icon = icons[provider or "user"] or (cfg and cfg.adapter and icons[cfg.adapter]) or icons.agent
+  return vim.fn.strdisplaywidth(icon) > 1 and icon .. " " or " " .. icon .. " "
+end
+
 ---@param session buffer_chat.Session
 ---@return string[], buffer_chat.Highlight[], buffer_chat.BlockRange[], buffer_chat.AnimTarget[], buffer_chat.Decoration[]
 function M.build_transcript(session)
@@ -485,7 +497,7 @@ function M.build_transcript(session)
     end
   end
 
-  local header = "# Buffer Chat · " .. session.provider_name
+  local header = "# Buffer Chat · " .. (session.is_group and "channel" or session.provider_name)
   if session.title and session.title ~= "" then
     header = header .. " · " .. session.title
   end
@@ -519,13 +531,22 @@ function M.build_transcript(session)
 
   if #session.blocks == 0 and session.is_group then
     for _, l in ipairs({
-      "Mention a provider to ask it: @" .. table.concat(config.provider_names(), ", @"),
-      "Add after:name to make it wait for another provider: @"
+      "Add an agent, with or without a task: /add " .. table.concat(config.provider_names(), ", /add ") .. ". /add all adds one of each. /bots lists them",
+      "Give it a name of its own: /add " .. (config.provider_names()[1] or "a") .. ":reviewer, then write to @reviewer",
+      "Write to an agent with its number: @" .. (config.provider_names()[1] or "a") .. "#01, or to all with @all. Refer to an answer with its id: #r1",
+      "Write after:name to make it wait for another agent: /add "
         .. (config.provider_names()[1] or "a")
         .. " after:"
         .. (config.provider_names()[2] or "b")
         .. " ...",
-      "Messages without a mention are kept as notes. /clear deletes all messages.",
+      "Messages without a mention are kept as notes. /cancel @name#01 cancels a task, /clear archives the messages and gives the agents new sessions, /remove @name#01 takes an agent out.",
+      "/channel lists the channels. /channel review opens the channel review, a separate chat.",
+      "/handoff review <goal> opens it too, and has the agent that answered last draft the first message there.",
+      km.edit_message and ("Press " .. km.edit_message .. " on a message to edit it while an agent has not started on it.") or nil,
+      "/recall #r1 withdraws an answer, /recall alone lets you choose a message." .. (km.recall and (" " .. km.recall .. " withdraws the one at the cursor.") or ""),
+      km.mention_topic and ("Press " .. km.mention_topic .. " on the title of an answer to reply to its topic.") or nil,
+      km.refer_answer and ("Press " .. km.refer_answer .. " on the title of an answer to refer to it.") or nil,
+      "Press gf on a #r1 to go to that answer.",
     }) do
       hls[#hls + 1] = { row = #lines, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
       lines[#lines + 1] = l
@@ -542,16 +563,54 @@ function M.build_transcript(session)
   local prev_kind = nil
   local assistant_header_shown = false
   local prev_turn = nil
+
+  -- The background goes over the whole line, the color only over the text, so that the log link can have its own.
+  -- The avatar is drawn over "## ". The buffer keeps the Markdown heading, so searching and copying still work.
+  ---@param provider? string nil for the user
+  ---@param name? string name of the agent; the provider is shown after it if it does not say it
+  local function title_hl(row, text, group, provider, name)
+    hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = group .. "Line" }
+    hls[#hls + 1] = { row = row, col_start = 0, col_end = #text, hl_group = group, priority = 200 }
+    decor[#decor + 1] = { row = row, col = 0, virt_text = { { avatar(provider), group .. "Avatar" } }, virt_text_pos = "overlay", priority = 210 }
+    decor[#decor + 1] = { row = row, col = 3, virt_text = { { " " } }, virt_text_pos = "inline", hl_mode = "combine" }
+    if name and provider and name ~= provider and not vim.startswith(name, provider .. "#") then
+      decor[#decor + 1] = {
+        row = row,
+        col = 3 + #name,
+        virt_text = { { " (" .. provider .. ")", group } },
+        virt_text_pos = "inline",
+        hl_mode = "combine",
+      }
+    end
+  end
+  -- Agents get their colors in the order they appear, so that the first few never share one.
+  local agent_groups, agent_count = {}, 0
+  local function agent_group(name)
+    if not agent_groups[name] then
+      agent_groups[name] = "BufferChatAgent" .. (agent_count % AGENT_COLORS + 1)
+      agent_count = agent_count + 1
+    end
+    return agent_groups[name]
+  end
+
   for blk_idx, blk in ipairs(session.blocks) do
     -- In a group, every task of an agent starts with the agent's name.
     local turn = session.turn_of and session.turn_of[blk.id] or nil
-    local assistant_header = "## " .. (turn and turn.name or "Assistant")
+    local speaker = turn and turn.name or "Assistant"
+    local assistant_header = "## " .. speaker
+    local topic = turn and session.topics and session.topics[turn.name]
+    local provider = topic and topic.provider or turn and turn.provider or not turn and session.provider_name or "agent"
     if turn and turn ~= prev_turn then
       if prev_kind ~= nil then
         lines[#lines + 1] = ""
       end
-      hls[#hls + 1] = { row = #lines, col_start = 0, col_end = -1, hl_group = "BufferChatRoleAssistant" }
-      lines[#lines + 1] = assistant_header
+      local link = blk.link and string.format("[log](%s)", blk.link) or nil
+      local header = assistant_header .. (turn.reply_id and (" · #r" .. turn.reply_id) or "") .. (link and (" · " .. link) or "")
+      title_hl(#lines, header, agent_group(speaker), provider, turn.provider and speaker)
+      if link then
+        hls[#hls + 1] = { row = #lines, col_start = #header - #link, col_end = #header, hl_group = "BufferChatPath", priority = 210 }
+      end
+      lines[#lines + 1] = header
       assistant_header_shown = true
       prev_kind = "user"
     end
@@ -571,10 +630,14 @@ function M.build_transcript(session)
         applied = " (mid-turn)",
         dropped = " (mid-turn, not applied)",
       })[blk.steer]
-      local target_label = blk.targets and (" → " .. table.concat(blk.targets, ", ")) or ""
-      lines[#lines + 1] = "## You" .. target_label .. (steer_label or "")
-      hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "BufferChatRoleUser" }
-      push_text(lines, blk.text or "", true)
+      lines[#lines + 1] = "## You" .. (steer_label or "") .. (blk.recalled and " (recalled)" or blk.edited and " (edited)" or "")
+      title_hl(hdr_row, lines[hdr_row + 1], "BufferChatUser")
+      if not blk.recalled then
+        push_text(lines, blk.text or "", true)
+      end
+      for row = hdr_row + 1, #lines - 1 do
+        hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "BufferChatUserLine" }
+      end
     elseif blk.kind == "assistant" or blk.kind == "thought" or blk.kind == "tool_call" or blk.kind == "plan" then
       if not assistant_header_shown then
         assistant_header_shown = true
@@ -584,7 +647,7 @@ function M.build_transcript(session)
         end
         local hdr_row = #lines
         lines[#lines + 1] = assistant_header
-        hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "BufferChatRoleAssistant" }
+        title_hl(hdr_row, assistant_header, agent_group(speaker), provider, speaker)
       elseif prev_kind ~= blk.kind and prev_kind ~= "user" then
         lines[#lines + 1] = ""
         start_row = #lines
@@ -912,14 +975,9 @@ function M.build_transcript(session)
         end
       end
     elseif blk.kind == "status" then
-      local link = blk.link and string.format("[log](%s)", blk.link) or nil
-      lines[#lines + 1] = blk.text .. (link and (" · " .. link) or "")
+      lines[#lines + 1] = blk.text
       local hl = blk.level == "error" and "BufferChatError" or (blk.active and "BufferChatThinking" or "BufferChatMuted")
       hls[#hls + 1] = { row = start_row, col_start = 0, col_end = #blk.text, hl_group = hl }
-      if link then
-        local line_len = #lines[#lines]
-        hls[#hls + 1] = { row = start_row, col_start = line_len - #link, col_end = line_len, hl_group = "BufferChatPath" }
-      end
       if blk.active then
         anim_targets[#anim_targets + 1] = {
           row = start_row,
@@ -1211,6 +1269,105 @@ function M.build_animation_extmarks(target, line, frame, now_ns)
   return marks
 end
 
+---Whether two colors are too close to tell apart at a glance.
+---@param c1 integer
+---@param c2 integer
+---@return boolean
+local function similar_rgb(c1, c2)
+  local diff = 0
+  for _, unit in ipairs({ 0x10000, 0x100, 1 }) do
+    diff = diff + math.abs(math.floor(c1 / unit) % 256 - math.floor(c2 / unit) % 256)
+  end
+  return diff < 72
+end
+
+---@param c integer
+---@return number
+local function luminance(c)
+  local sum = 0
+  for i, weight in ipairs({ 0.2126, 0.7152, 0.0722 }) do
+    local v = math.floor(c / 0x100 ^ (3 - i)) % 256 / 255
+    sum = sum + weight * (v <= 0.04045 and v / 12.92 or ((v + 0.055) / 1.055) ^ 2.4)
+  end
+  return sum
+end
+
+---Move a color towards the text color until it is easy to read on the background.
+---@param fg integer
+---@param bg integer
+---@param text_fg integer
+---@return integer
+local function readable_rgb(fg, bg, text_fg)
+  for step = 0, 10 do
+    local color = blend_rgb(fg, text_fg, step / 10)
+    local a, b = luminance(color), luminance(bg)
+    if (math.max(a, b) + 0.05) / (math.min(a, b) + 0.05) >= 6 then
+      return color
+    end
+  end
+  return text_fg
+end
+
+---Define the groups of the user and the agents from colors of the color scheme: `<name>` for the title text, and
+---`<name>Line` for the background of the line.
+local function set_speaker_highlights()
+  local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
+  -- Without a background (transparent), assume the usual one.
+  local bg = normal.bg or (vim.o.background == "light" and 0xffffff or 0x000000)
+
+  local text_fg = normal.fg or (vim.o.background == "light" and 0x000000 or 0xffffff)
+
+  local function define(name, source, tint)
+    local hl = vim.api.nvim_get_hl(0, { name = source, link = false })
+    local fg = hl.fg and readable_rgb(hl.fg, bg, text_fg) or nil
+    vim.api.nvim_set_hl(0, name, { fg = fg, ctermfg = hl.ctermfg, bold = true, cterm = { bold = true }, default = true })
+    -- From the group itself, which the user may have defined.
+    local title = vim.api.nvim_get_hl(0, { name = name, link = false })
+    vim.api.nvim_set_hl(0, name .. "Avatar", {
+      fg = title.fg and bg or nil,
+      bg = title.fg,
+      ctermfg = title.ctermfg,
+      bold = true,
+      reverse = title.fg == nil,
+      cterm = { bold = true, reverse = true },
+      default = true,
+    })
+    vim.api.nvim_set_hl(0, name .. "Line", { bg = fg and blend_rgb(bg, fg, tint) or nil, default = true })
+  end
+
+  define("BufferChatUser", "BufferChatRoleUser", 0.16)
+
+  local used = { resolve_hl_fg("BufferChatRoleUser") }
+  local distinct, rest = {}, {}
+  for _, source in ipairs({
+    "BufferChatRoleAssistant",
+    "String",
+    "Constant",
+    "Type",
+    "Special",
+    "DiagnosticWarn",
+    "DiagnosticOk",
+    "DiagnosticHint",
+    "DiagnosticError",
+  }) do
+    local fg = resolve_hl_fg(source)
+    local taken = fg == nil
+    for _, other in ipairs(used) do
+      taken = taken or similar_rgb(fg, other)
+    end
+    if taken then
+      rest[#rest + 1] = source
+    else
+      used[#used + 1] = fg
+      distinct[#distinct + 1] = source
+    end
+  end
+  vim.list_extend(distinct, rest)
+  for i = 1, AGENT_COLORS do
+    define("BufferChatAgent" .. i, distinct[i], 0.1)
+  end
+end
+
 function M.setup_highlights()
   local defs = {
     BufferChatTitle = { link = "Title" },
@@ -1229,12 +1386,13 @@ function M.setup_highlights()
     BufferChatError = { link = "DiagnosticError" },
     BufferChatMuted = { link = "Comment" },
     BufferChatSeparator = { link = "NonText" },
-    BufferChatPromptHeader = { link = "Special" },
+    BufferChatPromptHeader = { link = "BufferChatUser" },
   }
   for name, spec in pairs(defs) do
     spec.default = true
     vim.api.nvim_set_hl(0, name, spec)
   end
+  set_speaker_highlights()
 
   local muted_fg = resolve_hl_fg("BufferChatMuted") or resolve_hl_fg("Comment")
   local think_fg = resolve_hl_fg("BufferChatThinking") or resolve_hl_fg("DiagnosticInfo")

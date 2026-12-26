@@ -1,4 +1,5 @@
 local config = require("buffer-chat.config")
+local group_mod = require("buffer-chat.group")
 local providers = require("buffer-chat.providers")
 local util = require("buffer-chat.util")
 local view_mod = require("buffer-chat.view")
@@ -22,6 +23,19 @@ Write the first prompt for that session. Do not start on the goal and do not use
 Include only what matters for the goal: relevant decisions and their reasons, constraints, the current state, approaches already ruled out, and open problems. List the relevant files one per line as @relative/path. State anything unverified as unverified. End with the goal as a clear instruction.
 
 Reply with the prompt between <handoff> and </handoff> tags and nothing else.]]
+
+local CHANNEL_HANDOFF_PROMPT = [[
+@%s We are handing work off to the new channel "%s". The agents there start without context: they do not see this chat. The goal there:
+
+%s
+
+Write the first message for that channel. Do not start on the goal, and do not change any files. All messages of this channel are in %s, one JSON object per line; read it if the goal needs something from other topics.
+
+Include only what matters for the goal: relevant decisions and their reasons, constraints, the current state, approaches already ruled out, and open problems. List the relevant files one per line as @relative/path. State anything unverified as unverified. End with the goal as a clear instruction.
+
+Topics and answer ids of this channel mean nothing there, so give the content instead of an id. Do not write an agent's name with an @ before it; that would call the agent.
+
+Reply with the message between <handoff> and </handoff> tags and nothing else.]]
 
 local REVIEW_PROMPT = [[
 Give an independent second opinion on another agent's work in this directory. This is a read-only review: do not modify any files and do not write a plan file. Report your findings in the chat.
@@ -98,7 +112,7 @@ local function idle_source()
     return nil
   end
   if source.session.is_group or source.session.group then
-    util.notify("not available in a group chat; mention a provider with @ instead", vim.log.levels.WARN)
+    util.notify("not available in a channel; use /add to ask another provider", vim.log.levels.WARN)
     return nil
   end
   if source.session:is_busy() then
@@ -148,8 +162,136 @@ local function start_handoff(source, provider, goal)
   end
 end
 
----@param args? string "[provider] <goal>"
+---Have an agent of a channel draft the first message of another channel, and open that one.
+---A topic that the goal mentions (`@a#01`) writes the draft, or else the one of the log or title the cursor is in, or
+---else the one that answered last. The draft adds the providers that it mentions (`@b`), or else the one of the writer.
+---@param source buffer_chat.View a channel, or the log of one of its agents
+---@param args string "<channel> <goal>"
+---@return boolean, string? err
+function M.channel_handoff(source, args)
+  local home = source._log_of or source
+  local group = home.session
+  local name, goal = vim.trim(args):match("^(%S+)%s+(.+)$")
+  if not name or vim.trim((goal:gsub("@%S+", ""))) == "" then
+    return false, "name the new channel and say what to do there: /handoff review check the new parser"
+  end
+  local channel, name_err = group_mod.channel_name(name)
+  if not channel then
+    return false, name_err
+  elseif channel == group.channel then
+    return false, "this is the channel " .. channel .. " already; name another one"
+  end
+
+  local writer, readers = nil, {}
+  local mentioned, _, _, _, _, broadcast = group_mod.parse_mentions(goal, group:topic_names(), true)
+  for _, mention in ipairs(mentioned) do
+    if group.topics[mention] then
+      writer = writer or mention
+    elseif vim.tbl_contains(config.provider_names(), mention) then
+      if not broadcast[mention] then
+        readers[#readers + 1] = mention
+      end
+    else
+      return false, "there is no topic " .. mention
+    end
+  end
+  if next(broadcast) then
+    readers[#readers + 1] = "all"
+  end
+  writer = writer or source.session.group_name or source:topic_at_cursor()
+  if not writer then
+    for _, answer in ipairs(group:answers(math.huge)) do
+      writer = writer or (group.topics[answer.from] and answer.from)
+    end
+  end
+  if not writer then
+    return false, "this channel has no answer to work from yet"
+  end
+  if not group.topics[writer] then
+    return false, writer .. " was removed from this channel. Mention another topic"
+  end
+  local provider = group.topics[writer].provider
+  if not vim.tbl_contains(config.provider_names(), provider) then
+    return false, writer .. " cannot write the draft: its provider is not configured. Mention another topic"
+  end
+  if #readers == 0 then
+    readers[1] = provider
+  end
+
+  local text = CHANNEL_HANDOFF_PROMPT:format(writer, channel, quote(vim.trim(goal)), group:path())
+  local refs = vim.tbl_map(function(id)
+    return "#r" .. id
+  end, group_mod.parse_refs(goal))
+  if #refs > 0 then
+    -- References in quoted lines do not count.
+    text = text .. "\n\nThe goal refers to " .. table.concat(refs, " ")
+  end
+  local target
+  local task, err = group:ask(text, function(task)
+    local draft = M._extract_draft(task.output or "")
+    if task.outcome ~= "done" or draft == "" then
+      util.notify(string.format("handoff to #%s failed: %s wrote no draft", channel, writer), vim.log.levels.ERROR)
+      return
+    end
+    if not target or target._closed then
+      util.notify(string.format("#%s was closed; the draft is in #%s", channel, group.channel), vim.log.levels.WARN)
+      return
+    end
+    target:add_draft("/add " .. table.concat(readers, ",") .. "\n" .. draft)
+    if vim.api.nvim_get_current_buf() == target.buf and vim.api.nvim_get_mode().mode == "n" then
+      target:focus_prompt(false)
+    end
+    util.notify(string.format("handoff draft ready in #%s: edit it, then send", channel), vim.log.levels.INFO)
+  end)
+  if not task then
+    return false, err
+  end
+  -- After submit() is done with the source, but while the user is still here: finishing later must not take over a window.
+  vim.schedule(function()
+    target = view_mod.open_channel({ cwd = home._cwd, channel = channel })
+    if target then
+      target.session:add_notice("info", string.format("Handoff draft is being written by %s in #%s", writer, group.channel))
+    end
+  end)
+  return true
+end
+
+---@param source buffer_chat.View
+---@param args string
+local function handoff_from_channel(source, args)
+  local function run(text)
+    local ok, err = M.channel_handoff(source, text)
+    if not ok then
+      util.notify(err or "failed to request handoff", vim.log.levels.WARN)
+    end
+  end
+  if args ~= "" then
+    run(args)
+    return
+  end
+  vim.ui.input({ prompt = "Hand off to channel: " }, function(name)
+    name = vim.trim(name or "")
+    if name == "" or source._closed then
+      return
+    elseif name:find("%s") then
+      util.notify("a channel name has no spaces in it", vim.log.levels.WARN)
+      return
+    end
+    vim.ui.input({ prompt = "Goal (#" .. name:gsub("^#", "") .. "): " }, function(goal)
+      if vim.trim(goal or "") ~= "" and not source._closed then
+        run(name .. " " .. goal)
+      end
+    end)
+  end)
+end
+
+---@param args? string "[provider] <goal>", or "<channel> <goal>" in a channel
 function M.handoff(args)
+  local current = view_mod.get(vim.api.nvim_get_current_buf())
+  if current and (current._group or current._log_of) then
+    handoff_from_channel(current, vim.trim(args or ""))
+    return
+  end
   local source = idle_source()
   if not source then
     return

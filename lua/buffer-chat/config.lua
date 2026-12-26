@@ -36,6 +36,8 @@ local M = {}
 ---@field review string|false
 ---@field quote string|false
 ---@field changed_files string|false
+---@field mention_topic string|false
+---@field refer_answer string|false
 ---@field next_prompt string|false
 ---@field prev_prompt string|false
 ---@field next_change string|false
@@ -65,6 +67,7 @@ local M = {}
 ---@field auto_prompt_permissions boolean
 ---@field notify_turn_end boolean notify when a turn ends in a chat that is not visible
 ---@field winbar boolean
+---@field avatars table<string, string> icon in titles: `user`, a provider or adapter name, or `agent` for all others
 ---@field log_file? string
 ---@field completion buffer_chat.CompletionConfig
 ---@field keymaps buffer_chat.KeymapsConfig
@@ -94,6 +97,13 @@ M.defaults = {
   auto_prompt_permissions = true,
   notify_turn_end = true,
   winbar = true,
+  avatars = {
+    user = "\u{f007}", -- Nerd Font
+    agy = "✦",
+    claude = "✻",
+    codex = "⬢",
+    agent = "●",
+  },
   log_file = nil,
   completion = {
     enabled = true,
@@ -120,6 +130,10 @@ M.defaults = {
     review = "<localleader>v",
     quote = "<localleader>q",
     changed_files = "<localleader>f",
+    edit_message = "<localleader>e",
+    recall = "<localleader>u",
+    mention_topic = "@",
+    refer_answer = "#",
     next_prompt = "]]",
     prev_prompt = "[[",
     next_change = "]c",

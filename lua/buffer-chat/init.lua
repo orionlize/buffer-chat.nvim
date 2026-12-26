@@ -31,10 +31,10 @@ function M.open(opts)
   return view.open(opts)
 end
 
----@param opts? { cwd?: string }
----@return buffer_chat.View
-function M.open_group(opts)
-  return view.open_group(opts)
+---@param opts? { cwd?: string, channel?: string }
+---@return buffer_chat.View?
+function M.open_channel(opts)
+  return view.open_channel(opts)
 end
 
 ---@param provider_name? string

@@ -31,6 +31,8 @@ local M = {}
 ---@field respond? fun(option?: table)
 ---@field level? "info"|"warn"|"error"
 ---@field tag? string
+---@field edited? boolean channel: the user changed the message after sending it
+---@field recalled? boolean channel: the user withdrew the message
 ---@field steer? "waiting"|"applied"|"dropped" set on messages sent while a turn was running
 ---@field parent_id? string
 ---@field is_question? boolean
@@ -38,14 +40,15 @@ local M = {}
 ---@field questions? table[]
 ---@field files? buffer_chat.ChangedFile[] files edited during a turn
 ---@field changes? buffer_chat.Change[] proposed file changes of a permission request
----@field targets? string[] providers mentioned in a group message
 ---@field link? string buffer name of an agent's log (group status line)
 ---@field active? boolean the agent is working (group status line)
 ---@field started_ns? integer
 
 ---@class buffer_chat.Session
----@field group? buffer_chat.Group the group chat this session works for
----@field group_name? string name of this session in the group, such as "claude#2"
+---@field group? buffer_chat.Group the channel this session works for
+---@field group_name? string name of this session in the group, such as "claude#02"
+---@field resume_id? string CLI session that a session of a group continues
+---@field options_changed? boolean the user has set an option; it is lost when the CLI is restarted
 ---@field log_url? string name of the buffer that shows this session, if it works for a group
 ---@field provider_name string
 ---@field adapter string
@@ -969,6 +972,7 @@ function Session:apply_config_option(config_id, value, cb)
     end
     return
   end
+  self.options_changed = true
   self.driver:set_config_option(config_id, value, function(err)
     if err then
       self:add_notice("error", string.format("Failed to set %s: %s", config_id, format_error(err)))
@@ -990,6 +994,7 @@ function Session:apply_mode(mode_id, cb)
     end
     return
   end
+  self.options_changed = true
   self.driver:set_mode(mode_id, function(err)
     if err then
       self:add_notice("error", "Failed to set mode: " .. format_error(err))
@@ -1009,6 +1014,7 @@ function Session:apply_model(model_id, cb)
     end
     return
   end
+  self.options_changed = true
   self.driver:set_model(model_id, function(err)
     if err then
       self:add_notice("error", "Failed to set model: " .. format_error(err))

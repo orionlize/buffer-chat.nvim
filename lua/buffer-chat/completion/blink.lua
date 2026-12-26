@@ -30,7 +30,13 @@ end
 
 ---@return string[]
 function Source:get_trigger_characters()
-  return { "/", "@", "$" }
+  local chars = { "/", "@", "$" }
+  local v = require("buffer-chat.view").get(vim.api.nvim_get_current_buf())
+  if v and (v.session.is_group or v.session.group) then
+    -- For `after:a,b` and `#r1`.
+    vim.list_extend(chars, { ":", ",", "#" })
+  end
+  return chars
 end
 
 ---@param ctx table
@@ -56,7 +62,7 @@ function Source:get_completions(ctx, callback)
     return nil
   end
   local line = (ctx and ctx.line) or vim.api.nvim_buf_get_lines(buf, row0, row0 + 1, false)[1] or ""
-  return completion.get_completions(v.session, line, row0, col0, callback)
+  return completion.get_completions(v.session, line, row0, col0, callback, v:get_prompt_lines(row0))
 end
 
 ---Register buffer-chat as a blink.cmp source for markdown chat buffers when blink.cmp is loaded.
