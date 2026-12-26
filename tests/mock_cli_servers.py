@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic mock CLI subprocesses for buffer-chat headless tests.
+"""Deterministic mock CLI subprocesses for huddle headless tests.
 
 Usage: mock_cli_servers.py <agy|claude|codex>
 """
@@ -350,7 +350,7 @@ def run_agy():
                 "sessionUpdate": "tool_call_update",
                 "toolCallId": "tc-1",
                 "status": "completed",
-                "rawOutput": "# buffer-chat",
+                "rawOutput": "# huddle",
             })
             send_update(session_id, {
                 "sessionUpdate": "tool_call",
@@ -567,7 +567,7 @@ def run_claude():
                 "session_id": session_id,
                 "message": {
                     "role": "user",
-                    "content": [{"type": "tool_result", "tool_use_id": "tu-1", "content": "# buffer-chat\nhello"}],
+                    "content": [{"type": "tool_result", "tool_use_id": "tu-1", "content": "# huddle\nhello"}],
                 },
             })
             send({
