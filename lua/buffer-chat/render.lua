@@ -18,6 +18,7 @@ local hl_autocmd_registered = false
 ---@field col_end integer
 ---@field hl_group string
 ---@field priority? integer
+---@field behind? boolean for a whole line: other highlights in it can have their own background
 
 ---@class buffer_chat.BlockRange
 ---@field start_row integer
@@ -25,6 +26,7 @@ local hl_autocmd_registered = false
 ---@field block_id string
 ---@field collapsible boolean
 ---@field anchor_row integer row to jump to
+---@field title_row? integer row of the title, if the block starts a message
 
 ---@class buffer_chat.AnimTarget
 ---@field row integer
@@ -37,10 +39,31 @@ local hl_autocmd_registered = false
 ---@class buffer_chat.Decoration
 ---@field row integer
 ---@field col integer
----@field virt_text table[]
----@field virt_text_pos string
+---@field virt_text? table[]
+---@field virt_text_pos? string
+---@field virt_lines? table[][]
+---@field virt_lines_above? boolean
+---@field end_col? integer
+---@field conceal? string
 ---@field hl_mode? string
 ---@field priority? integer
+
+---The title of a message. What is right-aligned in it depends on the cursor, so the view draws it.
+---@class buffer_chat.Title
+---@field row integer
+---@field last_row integer the hints are shown while the cursor is on `row` to `last_row`
+---@field block_id string
+---@field meta table[] virtual text
+---@field room integer cells to the right of the name
+
+---@class buffer_chat.TranscriptOpts
+---@field width? integer width of the text in the window
+---@field channel? buffer_chat.Group the channel that a log belongs to
+
+---@class buffer_chat.TranscriptExtra
+---@field titles buffer_chat.Title[]
+---@field rails table<integer, string> highlight group of the bar at the left, by row
+---@field agent_groups table<string, string> highlight group of each agent
 
 ---@param status? string
 ---@return boolean
@@ -462,14 +485,143 @@ local function avatar(provider)
   return vim.fn.strdisplaywidth(icon) > 1 and icon .. " " or " " .. icon .. " "
 end
 
+---@param key string|false|nil
+---@return string? short form of a key for hints
+function M.key_label(key)
+  if not key then
+    return nil
+  end
+  local leader = vim.g.maplocalleader or "\\"
+  key = key:gsub("<[lL]ocal[lL]eader>", (leader == " " and "<Space>" or leader):gsub("%%", "%%%%") .. "")
+  return key:lower() == "<cr>" and "↵" or key
+end
+
+---@param time integer
+---@return string
+local function clock(time)
+  local format = "%H:%M"
+  if os.date("%Y", time) ~= os.date("%Y") then
+    format = "%Y-%m-%d %H:%M"
+  elseif os.date("%j", time) ~= os.date("%j") then
+    format = "%m-%d %H:%M"
+  end
+  return os.date(format, time) --[[@as string]]
+end
+
+---@param chunks table[]
+---@return integer
+function M.chunks_width(chunks)
+  local width = 0
+  for _, chunk in ipairs(chunks) do
+    width = width + vim.fn.strdisplaywidth(chunk[1])
+  end
+  return width
+end
+
+---Join parts with dots. While they do not fit, those with the highest `drop` are left out.
+---@param parts { [1]: string, [2]?: string, drop?: integer }[] text, highlight group
+---@param room integer
+---@return table[] virtual text
+local function join_meta(parts, room)
+  while true do
+    local chunks, worst = {}, nil
+    for i, part in ipairs(parts) do
+      if i > 1 then
+        chunks[#chunks + 1] = { " · ", "BufferChatMeta" }
+      end
+      chunks[#chunks + 1] = { part[1], part[2] or "BufferChatMeta" }
+      if part.drop and (not worst or part.drop > parts[worst].drop) then
+        worst = i
+      end
+    end
+    if #chunks > 0 then
+      chunks[#chunks + 1] = { " " }
+    end
+    if not worst or M.chunks_width(chunks) <= room then
+      return chunks
+    end
+    table.remove(parts, worst)
+  end
+end
+
+local TOKEN_GROUPS = { ref = "BufferChatRef", dep = "BufferChatDep", command = "BufferChatCmd" }
+
+---Highlight mentions, references to answers, `after:`, and commands in the text of a message.
+---@param hls buffer_chat.Highlight[]
+---@param lines string[]
+---@param first_row integer
+---@param channel buffer_chat.Group
+---@param agent_groups table<string, string>
+function M.add_token_hls(hls, lines, first_row, channel, agent_groups)
+  local names = vim.tbl_keys(channel.topics or {})
+  table.sort(names)
+  for _, token in ipairs(require("buffer-chat.group").tokens(lines, names)) do
+    local group = TOKEN_GROUPS[token.kind]
+    if token.name == "all" then
+      group = "BufferChatMentionAll"
+    elseif token.kind == "mention" then
+      group = agent_groups[token.name] and (agent_groups[token.name] .. "Mention") or "BufferChatMention"
+    end
+    hls[#hls + 1] = { row = first_row + token.line - 1, col_start = token.col_start, col_end = token.col_end, hl_group = group, priority = 205 }
+  end
+end
+
+local STATUS_ICONS = {
+  queued = { "◷ ", "BufferChatPermission" },
+  blocked = { "⊘ ", "BufferChatError" },
+  failed = { "✖ ", "BufferChatError" },
+  dropped = { "✖ ", "BufferChatError" },
+  cancelled = { "— ", "BufferChatMuted" },
+  stopped = { "— ", "BufferChatMuted" },
+}
+
+local TOOL_ICONS = {
+  completed = { "✓ ", "BufferChatToolOk" },
+  failed = { "✖ ", "BufferChatError" },
+}
+
+---The help in an empty channel: a card with three lines.
+---@param session buffer_chat.Group
+---@return string[] lines, string title
+local function channel_card(session)
+  local km = config.options.keymaps
+  local function keys(list)
+    local out = {}
+    for _, item in ipairs(list) do
+      if item[1] then
+        out[#out + 1] = M.key_label(item[1]) .. " " .. item[2]
+      end
+    end
+    return table.concat(out, " · ")
+  end
+  -- No brackets: Markdown hides them, and the frame would not fit.
+  local provider = config.provider_names()[1] or "claude"
+  local card = {
+    string.format("/add %s add an agent · /add %s:name · /add all · @name call it · #r1 refer", provider, provider),
+    "after:name wait for it · /bots · /channel · /handoff · without a mention: a note",
+    "On a title: " .. keys({
+      { km.send, "log" },
+      { km.mention_topic, "reply" },
+      { km.refer_answer, "refer" },
+      { km.edit_message, "edit" },
+      { km.recall, "recall" },
+    }),
+  }
+  return card, "#" .. (session.channel or "channel")
+end
+
 ---@param session buffer_chat.Session
----@return string[], buffer_chat.Highlight[], buffer_chat.BlockRange[], buffer_chat.AnimTarget[], buffer_chat.Decoration[]
-function M.build_transcript(session)
+---@param opts? buffer_chat.TranscriptOpts
+---@return string[], buffer_chat.Highlight[], buffer_chat.BlockRange[], buffer_chat.AnimTarget[], buffer_chat.Decoration[], buffer_chat.TranscriptExtra
+function M.build_transcript(session, opts)
+  local width = opts and opts.width or 80
+  local channel = session.is_group and session or opts and opts.channel or nil
   local lines = {}
   local hls = {}
   local ranges = {}
   local anim_targets = {}
   local decor = {}
+  local titles, rails, texts = {}, {}, {}
 
   local max_lines = config.options.max_tool_output_lines
   local max_chars = config.options.max_tool_output_chars
@@ -521,7 +673,8 @@ function M.build_transcript(session)
   if km.select_config then
     hints[#hints + 1] = km.select_config .. " config"
   end
-  local hint_line = table.concat(hints, " · ")
+  -- A channel has its hints above the prompt.
+  local hint_line = session.is_group and "" or table.concat(hints, " · ")
   if hint_line ~= "" then
     local row = #lines
     push_line(lines, hint_line)
@@ -530,26 +683,34 @@ function M.build_transcript(session)
   lines[#lines + 1] = ""
 
   if #session.blocks == 0 and session.is_group then
-    for _, l in ipairs({
-      "Add an agent, with or without a task: /add " .. table.concat(config.provider_names(), ", /add ") .. ". /add all adds one of each. /bots lists them",
-      "Give it a name of its own: /add " .. (config.provider_names()[1] or "a") .. ":reviewer, then write to @reviewer",
-      "Write to an agent with its number: @" .. (config.provider_names()[1] or "a") .. "#01, or to all with @all. Refer to an answer with its id: #r1",
-      "Write after:name to make it wait for another agent: /add "
-        .. (config.provider_names()[1] or "a")
-        .. " after:"
-        .. (config.provider_names()[2] or "b")
-        .. " ...",
-      "Messages without a mention are kept as notes. /cancel @name#01 cancels a task, /clear archives the messages and gives the agents new sessions, /remove @name#01 takes an agent out.",
-      "/channel lists the channels. /channel review opens the channel review, a separate chat.",
-      "/handoff review <goal> opens it too, and has the agent that answered last draft the first message there.",
-      km.edit_message and ("Press " .. km.edit_message .. " on a message to edit it while an agent has not started on it.") or nil,
-      "/recall #r1 withdraws an answer, /recall alone lets you choose a message." .. (km.recall and (" " .. km.recall .. " withdraws the one at the cursor.") or ""),
-      km.mention_topic and ("Press " .. km.mention_topic .. " on the title of an answer to reply to its topic.") or nil,
-      km.refer_answer and ("Press " .. km.refer_answer .. " on the title of an answer to refer to it.") or nil,
-      "Press gf on a #r1 to go to that answer.",
-    }) do
-      hls[#hls + 1] = { row = #lines, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
-      lines[#lines + 1] = l
+    local card, title = channel_card(session)
+    local inner = 0
+    for _, l in ipairs(card) do
+      inner = math.max(inner, vim.fn.strdisplaywidth(l))
+    end
+    local first = #lines
+    -- Lines that wrap would break the frame.
+    local framed = inner + 4 <= width
+    for _, l in ipairs(card) do
+      local row = #lines
+      lines[row + 1] = l
+      hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+      texts[#texts + 1] = { row = row, lines = { l } }
+      if framed then
+        local pad = (" "):rep(inner - vim.fn.strdisplaywidth(l))
+        decor[#decor + 1] = { row = row, col = 0, virt_text = { { "│ ", "BufferChatSeparator" } }, virt_text_pos = "inline" }
+        decor[#decor + 1] = { row = row, col = #l, virt_text = { { pad .. " │", "BufferChatSeparator" } }, virt_text_pos = "inline" }
+      end
+    end
+    if framed then
+      local rest = ("─"):rep(inner - 1 - vim.fn.strdisplaywidth(title))
+      decor[#decor + 1] = {
+        row = first,
+        col = 0,
+        virt_lines = { { { "╭─ ", "BufferChatSeparator" }, { title, "BufferChatTitle" }, { " " .. rest .. "╮", "BufferChatSeparator" } } },
+        virt_lines_above = true,
+      }
+      decor[#decor + 1] = { row = #lines - 1, col = 0, virt_lines = { { { "╰" .. ("─"):rep(inner + 2) .. "╯", "BufferChatSeparator" } } } }
     end
     lines[#lines + 1] = ""
   elseif #session.blocks == 0 then
@@ -568,7 +729,9 @@ function M.build_transcript(session)
   -- The avatar is drawn over "## ". The buffer keeps the Markdown heading, so searching and copying still work.
   ---@param provider? string nil for the user
   ---@param name? string name of the agent; the provider is shown after it if it does not say it
+  ---@return integer width of the avatar and the text
   local function title_hl(row, text, group, provider, name)
+    local width_used = 6 + vim.fn.strdisplaywidth(text) - 3
     hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = group .. "Line" }
     hls[#hls + 1] = { row = row, col_start = 0, col_end = #text, hl_group = group, priority = 200 }
     decor[#decor + 1] = { row = row, col = 0, virt_text = { { avatar(provider), group .. "Avatar" } }, virt_text_pos = "overlay", priority = 210 }
@@ -581,6 +744,17 @@ function M.build_transcript(session)
         virt_text_pos = "inline",
         hl_mode = "combine",
       }
+      width_used = width_used + #provider + 3
+    end
+    return width_used
+  end
+  -- Draw over a part of a line. The text stays in the buffer. `conceal` is for windows where it wraps.
+  local function replace_text(row, from, to, chunks)
+    local covered = #chunks > 0 and M.chunks_width(chunks) or 0
+    chunks[#chunks + 1] = { (" "):rep(math.max(0, vim.fn.strdisplaywidth(lines[row + 1]:sub(from + 1, to)) - covered)) }
+    decor[#decor + 1] = { row = row, col = from, virt_text = chunks, virt_text_pos = "overlay", hl_mode = "combine", priority = 220 }
+    if covered == 0 then
+      decor[#decor + 1] = { row = row, col = from, end_col = to, conceal = "" }
     end
   end
   -- Agents get their colors in the order they appear, so that the first few never share one.
@@ -593,7 +767,10 @@ function M.build_transcript(session)
     return agent_groups[name]
   end
 
+  local prev_owner = nil
   for blk_idx, blk in ipairs(session.blocks) do
+    local first_row = #lines
+    local title_row = nil
     -- In a group, every task of an agent starts with the agent's name.
     local turn = session.turn_of and session.turn_of[blk.id] or nil
     local speaker = turn and turn.name or "Assistant"
@@ -606,11 +783,38 @@ function M.build_transcript(session)
       end
       local link = blk.link and string.format("[log](%s)", blk.link) or nil
       local header = assistant_header .. (turn.reply_id and (" · #r" .. turn.reply_id) or "") .. (link and (" · " .. link) or "")
-      title_hl(#lines, header, agent_group(speaker), provider, turn.provider and speaker)
-      if link then
-        hls[#hls + 1] = { row = #lines, col_start = #header - #link, col_end = #header, hl_group = "BufferChatPath", priority = 210 }
-      end
+      title_row = #lines
       lines[#lines + 1] = header
+      local used = title_hl(title_row, assistant_header, agent_group(speaker), provider, turn.provider and speaker)
+      if #header > #assistant_header then
+        replace_text(title_row, #assistant_header, #header, {})
+      end
+      local parts = {}
+      if turn.reply_id then
+        parts[#parts + 1] = { "#r" .. turn.reply_id }
+      end
+      if blk.status == "running" then
+        parts[#parts + 1] = { "live", "BufferChatThinking", drop = 1 }
+      elseif blk.hidden and turn.took then
+        parts[#parts + 1] = { turn.took, drop = 2 }
+      end
+      if blk.hidden and blk.files then
+        parts[#parts + 1] = { string.format("%d file%s", #blk.files, #blk.files == 1 and "" or "s"), drop = 1 }
+      end
+      if turn.ended_at then
+        parts[#parts + 1] = { clock(turn.ended_at), drop = 3 }
+      end
+      if link then
+        parts[#parts + 1] = { "log ↗", "BufferChatPath" }
+      end
+      local room = width - used - 1
+      titles[#titles + 1] = {
+        row = title_row,
+        last_row = blk.hidden and title_row or title_row + 1,
+        block_id = blk.id,
+        meta = join_meta(parts, room),
+        room = room,
+      }
       assistant_header_shown = true
       prev_kind = "user"
     end
@@ -630,13 +834,43 @@ function M.build_transcript(session)
         applied = " (mid-turn)",
         dropped = " (mid-turn, not applied)",
       })[blk.steer]
+      title_row = hdr_row
       lines[#lines + 1] = "## You" .. (steer_label or "") .. (blk.recalled and " (recalled)" or blk.edited and " (edited)" or "")
-      title_hl(hdr_row, lines[hdr_row + 1], "BufferChatUser")
+      local used = title_hl(hdr_row, lines[hdr_row + 1], blk.recalled and "BufferChatRecalled" or "BufferChatUser")
+      local mark = blk.recalled and " · recalled" or blk.edited and " · edited"
+      if mark then
+        local to = #lines[hdr_row + 1]
+        replace_text(hdr_row, to - #mark + 1, to, { { mark, "BufferChatMeta" } })
+      end
+      local parts = {}
+      if blk.to and not blk.recalled then
+        if #blk.to > 0 then
+          local route = {}
+          for i = 1, math.min(3, #blk.to) do
+            local name = blk.to[i]
+            route[#route + 1] = { i == 1 and "  → " or ", ", "BufferChatMeta" }
+            route[#route + 1] = { name, agent_group(name) }
+          end
+          if #blk.to > 3 then
+            route[#route + 1] = { " +" .. #blk.to - 3, "BufferChatMeta" }
+          end
+          decor[#decor + 1] = { row = hdr_row, col = #"## You", virt_text = route, virt_text_pos = "inline", hl_mode = "combine" }
+          used = used + M.chunks_width(route)
+        else
+          parts[#parts + 1] = { "note", drop = 1 }
+        end
+      end
+      if blk.time then
+        parts[#parts + 1] = { clock(blk.time), drop = 2 }
+      end
       if not blk.recalled then
         push_text(lines, blk.text or "", true)
+        texts[#texts + 1] = { row = hdr_row + 1, lines = vim.list_slice(lines, hdr_row + 2) }
       end
+      local room = width - used - 1
+      titles[#titles + 1] = { row = hdr_row, last_row = #lines - 1, block_id = blk.id, meta = join_meta(parts, room), room = room }
       for row = hdr_row + 1, #lines - 1 do
-        hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "BufferChatUserLine" }
+        hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "BufferChatUserLine", behind = true }
       end
     elseif blk.kind == "assistant" or blk.kind == "thought" or blk.kind == "tool_call" or blk.kind == "plan" then
       if not assistant_header_shown then
@@ -646,6 +880,7 @@ function M.build_transcript(session)
           start_row = #lines
         end
         local hdr_row = #lines
+        title_row = hdr_row
         lines[#lines + 1] = assistant_header
         title_hl(hdr_row, assistant_header, agent_group(speaker), provider, speaker)
       elseif prev_kind ~= blk.kind and prev_kind ~= "user" then
@@ -653,7 +888,11 @@ function M.build_transcript(session)
         start_row = #lines
       end
       if blk.kind == "assistant" then
+        local row = #lines
         push_text(lines, blk.text or "", true)
+        if not blk.parent_id then
+          texts[#texts + 1] = { row = row, lines = vim.list_slice(lines, row + 1) }
+        end
       elseif blk.kind == "thought" then
         local tlines = util.split_lines(blk.text or "")
         local hdr_row = #lines
@@ -761,6 +1000,9 @@ function M.build_transcript(session)
               hls[#hls + 1] = { row = hdr_row, col_start = s_pos - 1, col_end = e_pos, hl_group = "BufferChatError", priority = 210 }
             end
           end
+        end
+        if TOOL_ICONS[st] then
+          decor[#decor + 1] = { row = hdr_row, col = badge_start, virt_text = { TOOL_ICONS[st] }, virt_text_pos = "inline" }
         end
         if is_active_tool then
           anim_targets[#anim_targets + 1] = {
@@ -883,8 +1125,10 @@ function M.build_transcript(session)
           if km.reject then
             act_hints[#act_hints + 1] = km.reject .. " cancel"
           end
-          push_line(lines, "Action: " .. table.concat(act_hints, " · "))
-          hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+          if #act_hints > 0 then
+            push_line(lines, "Action: " .. table.concat(act_hints, " · "))
+            hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+          end
         else
           local marker = blk.perm_state == "resolved" and "✓" or "✗"
           push_line(lines, string.format("%s Question: %s — %s", marker, tostring(title), tostring(blk.chosen_label or blk.perm_state)))
@@ -950,13 +1194,24 @@ function M.build_transcript(session)
         if km.approve_select then
           act_hints[#act_hints + 1] = km.approve_select .. " select"
         end
-        push_line(lines, "Action: " .. table.concat(act_hints, " · "))
-        hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+        if #act_hints > 0 then
+          push_line(lines, "Action: " .. table.concat(act_hints, " · "))
+          hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+        end
       else
         local marker = blk.perm_state == "resolved" and "✓" or "✗"
         push_line(lines, string.format("%s Permission: %s — %s", marker, tostring(title), tostring(blk.chosen_label or blk.perm_state)))
         local group = blk.perm_state == "resolved" and "BufferChatToolOk" or "BufferChatMuted"
         hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = group }
+      end
+      if blk.perm_state == "pending" then
+        local line = ("─"):rep(math.max(8, math.min(width, 80) - 4))
+        for row = start_row, #lines - 1 do
+          decor[#decor + 1] = { row = row, col = 0, virt_text = { { "│ ", "BufferChatCardBorder" } }, virt_text_pos = "inline", priority = 150 }
+        end
+        local rail = { "▎ ", agent_group(speaker) }
+        decor[#decor + 1] = { row = start_row, col = 0, virt_lines = { { rail, { "╭" .. line, "BufferChatCardBorder" } } }, virt_lines_above = true }
+        decor[#decor + 1] = { row = #lines - 1, col = 0, virt_lines = { { rail, { "╰" .. line, "BufferChatCardBorder" } } } }
       end
     elseif blk.kind == "changes" then
       lines[#lines + 1] = ""
@@ -974,8 +1229,14 @@ function M.build_transcript(session)
           hls[#hls + 1] = { row = row, col_start = #lines[row + 1] - #unsaved, col_end = #lines[row + 1], hl_group = "BufferChatError" }
         end
       end
-    elseif blk.kind == "status" then
+    elseif blk.kind == "status" and not blk.hidden then
       lines[#lines + 1] = blk.text
+      if blk.text and not blk.active then
+        texts[#texts + 1] = { row = start_row, lines = { blk.text } }
+      end
+      if STATUS_ICONS[blk.status] then
+        decor[#decor + 1] = { row = start_row, col = 0, virt_text = { STATUS_ICONS[blk.status] }, virt_text_pos = "inline", priority = 150 }
+      end
       local hl = blk.level == "error" and "BufferChatError" or (blk.active and "BufferChatThinking" or "BufferChatMuted")
       hls[#hls + 1] = { row = start_row, col_start = 0, col_end = #blk.text, hl_group = hl }
       if blk.active then
@@ -1022,6 +1283,14 @@ function M.build_transcript(session)
               break
             end
           end
+          for di = #decor, 1, -1 do
+            local d = decor[di]
+            if d.row == row_idx - 1 and d.col > 0 then
+              d.col = d.col + #sub_prefix
+            elseif d.row < row_idx - 1 then
+              break
+            end
+          end
           for ai = #anim_targets, 1, -1 do
             local t = anim_targets[ai]
             if t.row == row_idx - 1 then
@@ -1038,15 +1307,36 @@ function M.build_transcript(session)
       end
     end
 
-    local end_row = math.max(start_row, #lines - 1)
+    local owner, rail = nil, nil
+    if blk.kind == "user" then
+      owner, rail = blk, blk.recalled and "BufferChatRecalled" or "BufferChatUser"
+    elseif turn or (blk.kind ~= "notice" and blk.kind ~= "status") then
+      owner, rail = turn or "assistant", agent_group(speaker)
+    end
+    for row = first_row, #lines - 1 do
+      -- The empty line between two messages belongs to neither.
+      if rail and not (row == first_row and lines[row + 1] == "" and owner ~= prev_owner) then
+        rails[row] = rail
+      end
+    end
+    prev_owner = owner
+
+    if blk.kind == "status" and blk.hidden then
+      start_row = title_row or start_row - 1
+      anchor_row = start_row
+    end
+    local end_row = blk.hidden and start_row or math.max(start_row, #lines - 1)
     ranges[#ranges + 1] = {
       start_row = start_row,
       end_row = end_row,
       block_id = blk.id,
       collapsible = (blk.kind == "thought" or blk.kind == "tool_call"),
       anchor_row = anchor_row or start_row,
+      title_row = title_row,
     }
-    prev_kind = blk.kind
+    if not blk.hidden then
+      prev_kind = blk.kind
+    end
   end
 
   local show_thinking = (session.state == "thinking") and (not has_running_tool or prev_kind == "thought")
@@ -1054,6 +1344,10 @@ function M.build_transcript(session)
     lines[#lines + 1] = ""
     local r = #lines
     lines[#lines + 1] = "Thinking..."
+    rails[r] = agent_group("Assistant")
+    if prev_owner == "assistant" then
+      rails[r - 1] = rails[r]
+    end
     hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatThinking" }
     anim_targets[#anim_targets + 1] = {
       row = r,
@@ -1069,42 +1363,117 @@ function M.build_transcript(session)
     lines[#lines + 1] = ""
   end
 
-  return lines, hls, ranges, anim_targets, decor
+  if channel then
+    -- After the loop, since a message can mention an agent that appears later.
+    for _, text in ipairs(texts) do
+      M.add_token_hls(hls, text.lines, text.row, channel, agent_groups)
+    end
+  end
+
+  return lines, hls, ranges, anim_targets, decor, { titles = titles, rails = rails, agent_groups = agent_groups }
 end
 
----@param session buffer_chat.Session
+---@param text string
+---@param group string
 ---@return string
-function M.build_winbar(session)
+local function winbar_item(text, group)
+  return "%#" .. group .. "#" .. util.escape_statusline(text)
+end
+
+---@param frame? integer
+---@return string
+local function spinner_at(frame)
+  return M.SPINNER_FRAMES[((frame or 0) % #M.SPINNER_FRAMES) + 1]
+end
+
+local AGENT_DOTS = {
+  permission = { "▲", "BufferChatPermission" },
+  waiting = { "◷", "BufferChatPermission" },
+  blocked = { "⊘", "BufferChatError" },
+  idle = { "●" },
+  stopped = { "○", "BufferChatMuted" },
+}
+local MAX_WINBAR_AGENTS = 4
+
+---@param group buffer_chat.Group
+---@param frame? integer
+---@param agent_groups table<string, string>
+---@return string
+local function channel_winbar(group, frame, agent_groups)
+  local info = group:channel_info()
+  -- Agents that are doing something are never left out for idle ones.
+  local shown, left = {}, MAX_WINBAR_AGENTS
+  for _, want_busy in ipairs({ true, false }) do
+    for i, agent in ipairs(info.agents) do
+      local busy = agent.status ~= "idle" and agent.status ~= "stopped"
+      if left > 0 and busy == want_busy then
+        shown[i], left = true, left - 1
+      end
+    end
+  end
+  local out = { winbar_item(" # " .. group.channel .. " ", "BufferChatUserAvatar"), winbar_item(" ", "BufferChatMeta") }
+  for i, agent in ipairs(info.agents) do
+    if shown[i] then
+      local color = agent_groups[agent.name] or "BufferChatMeta"
+      local dot = AGENT_DOTS[agent.status] or { spinner_at(frame), "BufferChatThinking" }
+      out[#out + 1] = winbar_item(" " .. dot[1] .. " ", dot[2] or color)
+      out[#out + 1] = winbar_item(agent.name .. " ", agent.status == "stopped" and "BufferChatMuted" or color)
+    end
+  end
+  if #info.agents > MAX_WINBAR_AGENTS then
+    out[#out + 1] = winbar_item(" +" .. #info.agents - MAX_WINBAR_AGENTS, "BufferChatMeta")
+  end
+  local right = {}
+  if info.others > 0 then
+    right[#right + 1] = "+" .. info.others .. "ch"
+  end
+  if info.running > 0 then
+    right[#right + 1] = info.running .. " running"
+  end
+  out[#out + 1] = "%<%=" .. winbar_item(table.concat(right, " · ") .. " ", "BufferChatMeta")
+  return table.concat(out)
+end
+
+---@param session buffer_chat.Session|buffer_chat.Group
+---@param frame? integer of the animation
+---@param agent_groups? table<string, string>
+---@return string
+function M.build_winbar(session, frame, agent_groups)
   if session.is_group then
-    return " " .. util.escape_statusline(table.concat(session:winbar_parts(), " │ ")) .. " "
+    return channel_winbar(session, frame, agent_groups or {})
   end
-  local parts = { "buffer-chat", session.group_name or session.provider_name }
-  local model = session:model_label()
-  if model ~= "" then
-    parts[#parts + 1] = model
+  local title = winbar_item(avatar(session.provider_name), "BufferChatAgent1Avatar")
+    .. winbar_item(" " .. (session.group_name or session.provider_name) .. "  ", "BufferChatAgent1")
+  local options = {}
+  for _, label in ipairs({ session:model_label(), session:mode_label() }) do
+    if label ~= "" then
+      options[#options + 1] = label
+    end
   end
-  local mode = session:mode_label()
-  if mode ~= "" then
-    parts[#parts + 1] = mode
-  end
-  parts[#parts + 1] = session.state
+  local right = {}
   if session.usage and type(session.usage.used) == "number" then
     local used = util.format_tokens(session.usage.used)
     local size = util.format_tokens(session.usage.size)
-    if size ~= "" then
-      parts[#parts + 1] = used .. "/" .. size
-    else
-      parts[#parts + 1] = used
-    end
+    right[#right + 1] = size ~= "" and (used .. "/" .. size) or used
   end
   if session.usage and type(session.usage.cost) == "number" and session.usage.cost > 0 then
-    if session.usage.cost >= 0.01 then
-      parts[#parts + 1] = string.format("$%.2f", session.usage.cost)
-    else
-      parts[#parts + 1] = string.format("$%.4f", session.usage.cost)
-    end
+    right[#right + 1] = string.format(session.usage.cost >= 0.01 and "$%.2f" or "$%.4f", session.usage.cost)
   end
-  return " " .. util.escape_statusline(table.concat(parts, " │ ")) .. " "
+  local dot, group = "●", "BufferChatToolOk"
+  if session.state == "permission" then
+    dot, group = "▲", "BufferChatPermission"
+  elseif session.state == "error" then
+    dot, group = "✖", "BufferChatError"
+  elseif session.state == "stopped" then
+    dot, group = "○", "BufferChatMuted"
+  elseif session.state ~= "idle" then
+    dot, group = spinner_at(frame), "BufferChatThinking"
+  end
+  return title
+    .. winbar_item(table.concat(options, " · "), "BufferChatMeta")
+    .. "%<%="
+    .. winbar_item(table.concat(right, " · ") .. "  ", "BufferChatMeta")
+    .. winbar_item(dot .. " " .. session.state .. " ", group)
 end
 
 ---@param c1 integer
@@ -1298,10 +1667,15 @@ end
 ---@param text_fg integer
 ---@return integer
 local function readable_rgb(fg, bg, text_fg)
+  local function contrast(color)
+    local a, b = luminance(color), luminance(bg)
+    return (math.max(a, b) + 0.05) / (math.min(a, b) + 0.05)
+  end
+  -- If the text itself has little contrast, asking for more would make all colors the same.
+  local enough = math.min(6, contrast(text_fg) * 0.7)
   for step = 0, 10 do
     local color = blend_rgb(fg, text_fg, step / 10)
-    local a, b = luminance(color), luminance(bg)
-    if (math.max(a, b) + 0.05) / (math.min(a, b) + 0.05) >= 6 then
+    if contrast(color) >= enough then
       return color
     end
   end
@@ -1316,6 +1690,18 @@ local function set_speaker_highlights()
   local bg = normal.bg or (vim.o.background == "light" and 0xffffff or 0x000000)
 
   local text_fg = normal.fg or (vim.o.background == "light" and 0x000000 or 0xffffff)
+
+  -- Text with a light background, for what is interactive in a channel.
+  local function chip(name, fg, tint, bold)
+    vim.api.nvim_set_hl(0, name, {
+      fg = fg,
+      bg = fg and blend_rgb(bg, fg, tint) or nil,
+      bold = bold,
+      underline = fg == nil,
+      cterm = { bold = bold, underline = true },
+      default = true,
+    })
+  end
 
   local function define(name, source, tint)
     local hl = vim.api.nvim_get_hl(0, { name = source, link = false })
@@ -1332,10 +1718,20 @@ local function set_speaker_highlights()
       cterm = { bold = true, reverse = true },
       default = true,
     })
+    chip(name .. "Mention", title.fg, 0.16, true)
     vim.api.nvim_set_hl(0, name .. "Line", { bg = fg and blend_rgb(bg, fg, tint) or nil, default = true })
   end
 
-  define("BufferChatUser", "BufferChatRoleUser", 0.16)
+  for name, source in pairs({ BufferChatRef = "Directory", BufferChatDep = "DiagnosticWarn", BufferChatCmd = "Keyword" }) do
+    local fg = resolve_hl_fg(source)
+    chip(name, fg and readable_rgb(fg, bg, text_fg), 0.12, false)
+  end
+  chip("BufferChatMention", text_fg, 0.12, true)
+  local everyone = resolve_hl_fg("Special")
+  chip("BufferChatMentionAll", everyone and readable_rgb(everyone, bg, text_fg), 0.16, true)
+
+  define("BufferChatUser", "BufferChatRoleUser", 0.08)
+  define("BufferChatRecalled", "Comment", 0)
 
   local used = { resolve_hl_fg("BufferChatRoleUser") }
   local distinct, rest = {}, {}
@@ -1364,7 +1760,7 @@ local function set_speaker_highlights()
   end
   vim.list_extend(distinct, rest)
   for i = 1, AGENT_COLORS do
-    define("BufferChatAgent" .. i, distinct[i], 0.1)
+    define("BufferChatAgent" .. i, distinct[i], 0.06)
   end
 end
 
@@ -1385,6 +1781,10 @@ function M.setup_highlights()
     BufferChatPermission = { link = "DiagnosticWarn" },
     BufferChatError = { link = "DiagnosticError" },
     BufferChatMuted = { link = "Comment" },
+    BufferChatMeta = { link = "Comment" },
+    BufferChatActionHint = { link = "Comment" },
+    BufferChatCardBorder = { link = "DiagnosticWarn" },
+    BufferChatComposerEdit = { link = "DiagnosticWarn" },
     BufferChatSeparator = { link = "NonText" },
     BufferChatPromptHeader = { link = "BufferChatUser" },
   }

@@ -13,6 +13,8 @@ local M = {}
 local sep_ns = vim.api.nvim_create_namespace("buffer_chat_boundary")
 local hl_ns = vim.api.nvim_create_namespace("buffer_chat_highlights")
 local anim_ns = vim.api.nvim_create_namespace("buffer_chat_anim")
+local rail_ns = vim.api.nvim_create_namespace("buffer_chat_rails")
+local prompt_ns = vim.api.nvim_create_namespace("buffer_chat_prompt")
 
 ---@type table<integer, buffer_chat.View>
 local views_by_buf = {}
@@ -42,6 +44,12 @@ local view_seq = 0
 ---@field private _restore_snap boolean
 ---@field private _ranges buffer_chat.BlockRange[]
 ---@field private _anim_targets buffer_chat.AnimTarget[]
+---@field private _titles buffer_chat.Title[]
+---@field private _title_marks table<buffer_chat.Title, integer>
+---@field private _hinted? buffer_chat.Title title that shows the keys for the message at the cursor
+---@field private _rails table<integer, string>
+---@field private _agent_groups table<string, string>
+---@field private _width? integer the transcript was rendered for
 ---@field private _anim_frame integer
 ---@field private _anim_timer? uv.uv_timer_t
 ---@field private _anim_running boolean
@@ -49,6 +57,8 @@ local view_seq = 0
 ---@field private _dirty boolean
 ---@field private _closed boolean
 ---@field private _initial_prompt? string
+---@field private _unloaded_prompt? string[] the unsent prompt, from when the buffer is unloaded until it is set up again
+---@field private _relist? boolean the buffer was unloaded, and is listed again when it is shown
 ---@field private _unseen? boolean a turn ended while the chat was not visible
 local View = {}
 View.__index = View
@@ -131,6 +141,16 @@ function M.find_running(provider_name, preferred_buf)
   return nil
 end
 
+---@param buf integer
+local function set_buf_options(buf)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "markdown"
+  vim.bo[buf].modifiable = true
+  vim.b[buf].buffer_chat = true
+end
+
 ---Set up a chat buffer without showing it.
 ---@param buf integer
 ---@param buf_name string
@@ -138,13 +158,7 @@ end
 ---@param warm_client? table
 ---@return buffer_chat.View
 local function attach_view(buf, buf_name, fields, warm_client)
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "hide"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].filetype = "markdown"
-  vim.bo[buf].modifiable = true
-  vim.b[buf].buffer_chat = true
-
+  set_buf_options(buf)
   pcall(vim.api.nvim_buf_set_name, buf, buf_name)
 
   local self = setmetatable({
@@ -158,6 +172,10 @@ local function attach_view(buf, buf_name, fields, warm_client)
     _restore_snap = false,
     _ranges = {},
     _anim_targets = {},
+    _titles = {},
+    _title_marks = {},
+    _rails = {},
+    _agent_groups = {},
     _anim_frame = 0,
     _anim_timer = nil,
     _anim_running = false,
@@ -185,10 +203,18 @@ end
 
 ---@param buf integer
 local function show_buf(buf)
+  if views_by_buf[buf] then
+    views_by_buf[buf]:_restore_buffer()
+  end
   vim.api.nvim_set_current_buf(buf)
   local win = vim.api.nvim_get_current_win()
   vim.wo[win].wrap = true
   vim.wo[win].linebreak = true
+end
+
+---Leave room for the bar at the left in lines that wrap. Only for this buffer in the window.
+local function indent_wrapped_lines()
+  vim.wo[0][0].showbreak = "  "
 end
 
 ---@param buf? integer buffer to use instead of a new one
@@ -290,7 +316,7 @@ function M.open_channel(opts)
       if win ~= -1 then
         vim.api.nvim_set_current_win(win)
       else
-        vim.api.nvim_set_current_buf(buf)
+        show_buf(buf)
       end
       return view
     end
@@ -444,6 +470,9 @@ function View:_notify_turn_end()
   )
 end
 
+-- Changes that come often and need no answer from the user, so several of them are drawn at once.
+local DRAWN_LATER = { stream = true, tool_stream = true, tool = true, plan = true }
+
 ---@param reason string
 function View:_on_session_change(reason)
   if reason == "commands" or reason == "skills" then
@@ -454,8 +483,11 @@ function View:_on_session_change(reason)
     local changed = vim.trim(self:get_prompt_text()) ~= self._edit.msg.text
     self:_end_edit(changed and self._edit.draft == "")
   end
-  if reason == "stream" or reason == "tool_stream" then
+  if DRAWN_LATER[reason] then
     self:schedule_render()
+  elseif reason == "usage" then
+    -- Only the winbar shows it.
+    self:_update_winbar(self._anim_frame)
   elseif reason == "toggle" then
     self:render_now(nil, false, true)
   else
@@ -515,7 +547,7 @@ function View:_task_range_at(row0)
   end
   for _, r in ipairs(self._ranges) do
     local owner = self.session.turn_of[r.block_id]
-    if owner and owner.id == r.block_id and (row0 == r.anchor_row or row0 == r.anchor_row - 1) then
+    if owner and owner.id == r.block_id and (row0 == r.anchor_row or row0 == r.title_row) then
       return r
     end
   end
@@ -587,7 +619,7 @@ function View:goto_answer_at_cursor()
         show_buf(home.buf)
       end
       -- The title, where the keys for the answer work.
-      vim.api.nvim_win_set_cursor(0, { math.max(r.anchor_row, 1), 0 })
+      vim.api.nvim_win_set_cursor(0, { (r.title_row or r.anchor_row) + 1, 0 })
       vim.cmd("normal! zt")
       home:_sync_modifiable()
       return true
@@ -829,9 +861,13 @@ function View:reply_at_cursor()
     height = 1,
     style = "minimal",
     border = "rounded",
-    title = " Reply to " .. name .. " ",
-    footer = " Enter send · Ctrl-J new line · Esc Esc close ",
+    title = string.format(" %s · quick reply ", name),
+    footer = " ↵ send · <C-j> new line · <Esc><Esc> keep ",
   })
+  local color = self._agent_groups[name]
+  if color then
+    vim.wo[win].winhighlight = string.format("FloatBorder:%s,FloatTitle:%s,FloatFooter:BufferChatMeta", color, color)
+  end
   vim.wo[win].wrap = true
   vim.wo[win].linebreak = true
 
@@ -1249,6 +1285,30 @@ function View:_init_buffer()
   self._last_prompt_lines = { "" }
 end
 
+---Set up the buffer again after `:bdelete`, which keeps the buffer and its autocommands, but not its text, options,
+---keymaps, and commands. The session goes on meanwhile, and the unsent prompt is kept.
+function View:_restore_buffer()
+  local prompt = self._unloaded_prompt
+  if not prompt or self._closed or not vim.api.nvim_buf_is_valid(self.buf) then
+    return
+  end
+  self._unloaded_prompt = nil
+  -- First, so that loading does not look for a file of that name.
+  vim.bo[self.buf].buftype = "nofile"
+  vim.fn.bufload(self.buf)
+  set_buf_options(self.buf)
+  self._ranges, self._titles, self._title_marks, self._rails, self._hinted = {}, {}, {}, {}, nil
+  self._restore_pending, self._restore_snap = false, false
+  self:_with_modifiable(function()
+    self:_init_buffer()
+  end)
+  self:_set_prompt(table.concat(prompt, "\n"))
+  self:_setup_keymaps()
+  self:_setup_commands()
+  self:_setup_buf_guard()
+  self:render_now()
+end
+
 ---@return integer
 function View:_get_sep_row()
   if not vim.api.nvim_buf_is_valid(self.buf) then
@@ -1314,6 +1374,211 @@ function View:_stop_anim_timer(close)
   end
 end
 
+---@return integer? cells for text in the narrowest window
+function View:_text_width()
+  local width
+  for _, win in ipairs(vim.fn.win_findbuf(self.buf)) do
+    local info = vim.fn.getwininfo(win)[1]
+    if info then
+      width = math.min(width or math.huge, info.width - info.textoff)
+    end
+  end
+  return width
+end
+
+---The channel that this view shows, or that the agent of this log belongs to.
+---@return buffer_chat.Group?
+function View:_channel_session()
+  local home = self._log_of or self
+  return home._group and home.session or nil
+end
+
+---The keys that work on a message.
+---@param title buffer_chat.Title
+---@return string[]
+function View:_action_hints(title)
+  local km, session = config.options.keymaps, self.session
+  local out = {}
+  local function add(key, label)
+    if key then
+      out[#out + 1] = render.key_label(key) .. " " .. label
+    end
+  end
+  local task = session.turn_of[title.block_id]
+  if task then
+    if task.member or task.log_url then
+      add(km.send, "log")
+    end
+    if session.topics[task.name] then
+      add(km.mention_topic, "reply")
+    end
+    if task.reply_id and task.detail ~= "Recalled" then
+      add(km.refer_answer, "ref")
+    end
+    if task.state ~= "over" then
+      add(km.cancel, "cancel")
+    end
+  end
+  local msg = session:message_of(title.block_id)
+  if msg and session:is_editable(msg) and (not task or task.state == "queued") then
+    add(km.edit_message, "edit")
+  end
+  if session:recallable_at(title.block_id) then
+    add(km.recall, "recall")
+  end
+  return out
+end
+
+---Draw the right side of a title: when and how it went, and the keys if the cursor is on the message.
+---@param title buffer_chat.Title
+---@param hints? string[]
+function View:_draw_title(title, hints)
+  local chunks = title.meta
+  if hints and #hints > 0 then
+    local room = title.room - 1
+    while #hints > 1 and vim.fn.strdisplaywidth(table.concat(hints, " · ")) > room do
+      hints[#hints] = nil
+    end
+    local text = table.concat(hints, " · ")
+    if vim.fn.strdisplaywidth(text) <= room then
+      local both = vim.fn.strdisplaywidth(text) + 3 + render.chunks_width(chunks) <= room
+      chunks = vim.list_extend({ { text, "BufferChatActionHint" } }, both and vim.list_extend({ { "   " } }, chunks) or { { " " } })
+    end
+  end
+  if #chunks == 0 and not self._title_marks[title] then
+    return
+  end
+  local ok, id = pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, title.row, 0, {
+    id = self._title_marks[title],
+    virt_text = #chunks > 0 and chunks or { { "" } },
+    virt_text_pos = "right_align",
+    hl_mode = "combine",
+    priority = 230,
+  })
+  if ok then
+    self._title_marks[title] = id
+  end
+end
+
+---Show the keys for the message at the cursor in its title, and nowhere else.
+function View:_update_hint()
+  if self._closed or not self._group or not vim.api.nvim_buf_is_valid(self.buf) then
+    return
+  end
+  local found
+  if vim.api.nvim_get_current_buf() == self.buf then
+    local row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
+    for _, title in ipairs(self._titles) do
+      if row0 >= title.row and row0 <= title.last_row then
+        found = title
+      end
+    end
+  end
+  if found ~= self._hinted then
+    if self._hinted then
+      self:_draw_title(self._hinted)
+    end
+    self._hinted = found
+    if found then
+      self:_draw_title(found, self:_action_hints(found))
+    end
+  end
+end
+
+---Draw the bars at the left of the messages.
+---@param rails table<integer, string>
+---@param from integer rows before this one still have the text they had
+---@param rows integer
+function View:_draw_rails(rails, from, rows)
+  -- A long transcript has a bar on each line, and while an agent writes, only the last lines change.
+  for row = 0, from - 1 do
+    if rails[row] ~= self._rails[row] then
+      from = row
+      break
+    end
+  end
+  self._rails = rails
+  vim.api.nvim_buf_clear_namespace(self.buf, rail_ns, from, -1)
+  for row = from, rows - 1 do
+    if rails[row] then
+      vim.api.nvim_buf_set_extmark(self.buf, rail_ns, row, 0, {
+        virt_text = { { "  ", rails[row] == "BufferChatUser" and "BufferChatUserLine" or nil } },
+        virt_text_pos = "inline",
+        hl_mode = "combine",
+        priority = 100,
+      })
+      vim.api.nvim_buf_set_extmark(self.buf, rail_ns, row, 0, {
+        virt_text = { { "▎", rails[row] } },
+        virt_text_win_col = 0,
+        virt_text_repeat_linebreak = true,
+        hl_mode = "combine",
+        priority = 100,
+      })
+    end
+  end
+end
+
+---@return table[] left, table[] right virtual text of the line above the prompt
+function View:_composer_header()
+  local km = config.options.keymaps
+  local send, stop = render.key_label(km.send_insert), render.key_label(km.cancel)
+  local meta = "BufferChatMeta"
+  if self._edit then
+    return { { "✎ Editing a sent message", "BufferChatComposerEdit" }, { " · its tasks are on hold", meta } },
+      { { (send and send .. " send · " or "") .. "unchanged: " .. self:_leave_edit_hint() .. " ", meta } }
+  end
+  local right = { { stop and self.session:is_busy() and (stop .. " stop ") or "", meta } }
+  local send_hint = send and (" · " .. send .. " send") or ""
+  if self._group then
+    return { { "#" .. self._channel, "BufferChatPromptHeader" }, { " · @ mention · # ref · /add bot" .. send_hint, meta } }, right
+  end
+  return { { "Message " .. (self.session.group_name or self.session.provider_name), "BufferChatPromptHeader" }, { send_hint, meta } }, right
+end
+
+---Mark the first line of the prompt, and highlight mentions and the like while they are typed.
+function View:_decorate_prompt()
+  if self._closed or not vim.api.nvim_buf_is_valid(self.buf) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(self.buf, prompt_ns, 0, -1)
+  local first = self._protected_end_row
+  local lines = vim.api.nvim_buf_get_lines(self.buf, first, -1, false)
+  for i = 1, #lines do
+    vim.api.nvim_buf_set_extmark(self.buf, prompt_ns, first + i - 1, 0, {
+      virt_text = { { i == 1 and "› " or "  ", self._edit and "BufferChatComposerEdit" or "BufferChatPromptHeader" } },
+      virt_text_pos = "inline",
+      -- Typed text goes after it.
+      right_gravity = false,
+    })
+  end
+  local channel = self:_channel_session()
+  if channel then
+    local hls = {}
+    render.add_token_hls(hls, lines, first, channel, (self._log_of or self)._agent_groups)
+    for _, h in ipairs(hls) do
+      pcall(vim.api.nvim_buf_set_extmark, self.buf, prompt_ns, h.row, h.col_start, {
+        end_row = h.row,
+        end_col = h.col_end,
+        hl_group = h.hl_group,
+        priority = h.priority,
+      })
+    end
+  end
+end
+
+---@param frame? integer
+function View:_update_winbar(frame)
+  if not config.options.winbar then
+    return
+  end
+  local text = render.build_winbar(self.session, frame, self._agent_groups)
+  for _, win in ipairs(vim.fn.win_findbuf(self.buf)) do
+    if vim.wo[win].winbar ~= text then
+      vim.wo[win].winbar = text
+    end
+  end
+end
+
 function View:_render_animation_frame()
   if self._closed or not vim.api.nvim_buf_is_valid(self.buf) then
     return
@@ -1322,6 +1587,7 @@ function View:_render_animation_frame()
   if #self._anim_targets == 0 then
     return
   end
+  self:_update_winbar(self._anim_frame)
   local line_count = vim.api.nvim_buf_line_count(self.buf)
   local now_ns = vim.uv.hrtime()
   local frame = self._anim_frame
@@ -1395,6 +1661,7 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
   if self._closed or not vim.api.nvim_buf_is_valid(self.buf) then
     return
   end
+  self:_restore_buffer()
   if self._timer then
     pcall(function()
       self._timer:stop()
@@ -1429,11 +1696,14 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
     local row0 = vim.api.nvim_win_get_cursor(win)[1] - 1
     local r = row0 < sep_row and self:_task_range_at(row0)
     if r then
-      task_rows[win] = { id = r.block_id, offset = row0 - r.anchor_row }
+      task_rows[win] = { id = r.block_id, on_title = row0 == r.title_row }
     end
   end
 
-  local new_lines, hls, ranges, anim_targets, decor = render.build_transcript(self.session)
+  self._width = self:_text_width()
+  local new_lines, hls, ranges, anim_targets, decor, extra =
+    render.build_transcript(self.session, { width = self._width, channel = self:_channel_session() })
+  local same_rows = 0 -- lines at the start that are not replaced
   local new_sep_row = #new_lines
   local delta = new_sep_row - sep_row
 
@@ -1497,6 +1767,7 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
       while suffix < (min_len - prefix) and old_lines[old_len - suffix] == new_lines[new_len - suffix] do
         suffix = suffix + 1
       end
+      same_rows = prefix
       local old_end = old_len - suffix
       local new_end = new_len - suffix
       if prefix < old_end or prefix < new_end then
@@ -1523,11 +1794,26 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
     self._anim_frame = 0
   end
 
+  self._agent_groups = extra.agent_groups
+  self:_draw_rails(extra.rails, same_rows, new_sep_row)
   vim.api.nvim_buf_clear_namespace(self.buf, hl_ns, 0, -1)
+  self._titles, self._title_marks, self._hinted = extra.titles, {}, nil
+  for _, title in ipairs(self._titles) do
+    self:_draw_title(title)
+  end
   local line_count = vim.api.nvim_buf_line_count(self.buf)
   for _, h in ipairs(hls) do
     if h.row >= 0 and h.row < line_count then
-      if h.col_start == 0 and h.col_end == -1 then
+      if h.behind then
+        -- The background of a line_hl_group would hide the others.
+        pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, h.row, 0, {
+          end_row = h.row + 1,
+          end_col = 0,
+          hl_group = h.hl_group,
+          hl_eol = true,
+          priority = 90,
+        })
+      elseif h.col_start == 0 and h.col_end == -1 then
         pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, h.row, 0, {
           line_hl_group = h.hl_group,
         })
@@ -1546,33 +1832,45 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
       pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, d.row, d.col or 0, {
         virt_text = d.virt_text,
         virt_text_pos = d.virt_text_pos,
+        virt_lines = d.virt_lines,
+        virt_lines_above = d.virt_lines_above,
+        end_col = d.end_col,
+        conceal = d.conceal,
         hl_mode = d.hl_mode,
         priority = d.priority or 200,
       })
     end
   end
   if new_sep_row < line_count then
+    -- As wide as any window.
     pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, new_sep_row, 0, {
+      virt_text = { { ("─"):rep(math.max(vim.o.columns, 48)), self._edit and "BufferChatComposerEdit" or "BufferChatSeparator" } },
+      virt_text_pos = "overlay",
       line_hl_group = "BufferChatSeparator",
     })
   end
   if new_sep_row + 1 < line_count then
+    local left, right = self:_composer_header()
+    local covered = vim.fn.strdisplaywidth(render.PROMPT_HEADER)
+    left[#left + 1] = { (" "):rep(math.max(0, covered - render.chunks_width(left))) }
     pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, new_sep_row + 1, 0, {
+      virt_text = left,
+      virt_text_pos = "overlay",
       line_hl_group = "BufferChatPromptHeader",
-      virt_text = self._edit and { { "editing a sent message · leave it as it was with " .. self:_leave_edit_hint(), "BufferChatMuted" } } or nil,
     })
+    if render.chunks_width(left) + render.chunks_width(right) < (self._width or 80) then
+      pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, new_sep_row + 1, 0, { virt_text = right, virt_text_pos = "right_align" })
+    end
   end
+  self:_decorate_prompt()
+  self:_update_winbar(self._anim_frame)
   self:_render_animation_frame()
   self:_sync_anim_timer()
 
   local total_lines = vim.api.nvim_buf_line_count(self.buf)
-  local wb = config.options.winbar and render.build_winbar(self.session) or nil
   local cur_win = vim.api.nvim_get_current_win()
   for _, st in ipairs(win_states) do
     if vim.api.nvim_win_is_valid(st.win) then
-      if wb then
-        vim.wo[st.win].winbar = wb
-      end
       if snap_to_prompt and st.win == cur_win then
         local target_row = math.min(total_lines, new_sep_row + 3)
         pcall(vim.api.nvim_win_set_cursor, st.win, { target_row, 0 })
@@ -1583,7 +1881,8 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
       elseif task_rows[st.win] then
         for _, r in ipairs(ranges) do
           if r.block_id == task_rows[st.win].id then
-            local row = r.anchor_row + task_rows[st.win].offset + 1
+            -- The status line goes away when the task is done.
+            local row = (task_rows[st.win].on_title and r.title_row or r.anchor_row) + 1
             if vim.api.nvim_win_get_cursor(st.win)[1] ~= row then
               pcall(vim.api.nvim_win_set_cursor, st.win, { row, st.col })
             end
@@ -1605,6 +1904,7 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
   end
 
   self:_sync_modifiable()
+  self:_update_hint()
 end
 
 ---@return string
@@ -2329,9 +2629,11 @@ function View:_setup_keymaps()
     permission.respond(self.session, "select")
   end, "select permission response")
 
-  map("n", km.select_config, function()
-    self:select_config()
-  end, "select config option")
+  if not self._group then
+    map("n", km.select_config, function()
+      self:select_config()
+    end, "select config option")
+  end
 
   map("n", km.stop, function()
     self.session:stop()
@@ -2341,9 +2643,11 @@ function View:_setup_keymaps()
     require("buffer-chat.relay").handoff()
   end, "hand off to a new chat or channel")
 
-  map("n", km.review, function()
-    require("buffer-chat.relay").review()
-  end, "review last answer with another provider")
+  if not self._group and not self._log_of then
+    map("n", km.review, function()
+      require("buffer-chat.relay").review()
+    end, "review last answer with another provider")
+  end
 
   map("x", km.quote, function()
     local from, to, mode = vim.fn.getpos("v"), vim.fn.getpos("."), vim.api.nvim_get_mode().mode
@@ -2387,25 +2691,76 @@ function View:_setup_autocmds()
         self._unseen = false
       end
       self:_sync_modifiable()
+      self:_update_hint()
       if ev.event == "BufEnter" or ev.event == "WinEnter" then
         self:_maybe_auto_prompt()
       end
     end,
   })
-  if self._log_of then
-    vim.api.nvim_create_autocmd("BufWinEnter", {
-      group = group,
-      buffer = self.buf,
-      callback = function()
+  vim.api.nvim_create_autocmd("BufWinEnter", {
+    group = group,
+    buffer = self.buf,
+    callback = function()
+      if self._relist then
+        self._relist = nil
+        vim.bo[self.buf].buflisted = true
+      end
+      indent_wrapped_lines()
+      if self._log_of then
         self:render_now()
-      end,
-    })
-  end
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "WinLeave", "BufLeave" }, {
+    group = group,
+    buffer = self.buf,
+    callback = function()
+      vim.schedule(function()
+        self:_update_hint()
+      end)
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "TextChangedP" }, {
+    group = group,
+    buffer = self.buf,
+    callback = function()
+      -- After a change above the prompt, everything is drawn again anyway.
+      if not self._restore_pending then
+        self:_decorate_prompt()
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("WinResized", {
+    group = group,
+    callback = function()
+      local width = self:_text_width()
+      if width and width ~= self._width then
+        self:schedule_render()
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd("InsertEnter", {
     group = group,
     buffer = self.buf,
     callback = function()
       completion_blink.register()
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufUnload", {
+    group = group,
+    buffer = self.buf,
+    callback = function()
+      if self._closed or self._unloaded_prompt then
+        return
+      end
+      self._unloaded_prompt = vim.api.nvim_buf_get_lines(self.buf, self._protected_end_row, -1, false)
+      self._relist = not self._log_of
+      self:_stop_anim_timer(false)
+      self._anim_targets = {}
+      -- Deferred: the buffer cannot be loaded here, and if it is wiped out, the view is closed by then.
+      vim.schedule(function()
+        self:_restore_buffer()
+      end)
     end,
   })
   vim.api.nvim_create_autocmd("BufWipeout", {
@@ -2423,6 +2778,7 @@ function View:destroy()
   end
   self._closed = true
   views_by_buf[self.buf] = nil
+  pcall(vim.api.nvim_del_augroup_by_name, "BufferChatView_" .. tostring(self.buf))
   if last_buf == self.buf then
     last_buf = nil
   end

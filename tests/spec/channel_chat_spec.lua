@@ -59,13 +59,21 @@ run_test("channel: notes, mentions, shared history, queueing, restore, and clear
     group.MAX_UNREAD_BYTES = 60000
     assert_true(short:find("older messages are left out", 1, true) and short:find(group.log_path(h.cwd), 1, true), short)
 
-    -- Messages survive closing the buffer; the agents' logs do not.
     local log_buf = h.v._logs[g.members["mock_claude#01"]].buf
+    local function mapped(buf, key)
+      return vim.api.nvim_buf_call(buf, function()
+        return vim.fn.maparg(vim.keycode("<localleader>" .. key), "n", false, true).buffer == 1
+      end)
+    end
+    assert_true(not mapped(h.v.buf, "c") and mapped(log_buf, "c"), "config belongs to the agent log")
+    assert_true(not mapped(h.v.buf, "v") and not mapped(log_buf, "v"), "review requires a single chat")
+
+    -- Messages survive closing the buffer; the agents' logs do not.
     vim.api.nvim_buf_delete(h.v.buf, { force = true })
     wait_for(function() return not vim.api.nvim_buf_is_valid(log_buf) end, 1000, "logs deleted with the group")
     h.open()
     h.has("note: use tabs")
-    assert_true(h.text():find("## mock_claude#01 · #r2\nDone · %d%d%d%d%-[^\n]*\n\ncall it Foo") ~= nil, h.text())
+    assert_true(h.text():find("## mock_claude#01 · #r2\ncall it Foo", 1, true) ~= nil, h.text())
 
     local items
     require("buffer-chat.completion").get_completions(h.g, "@mock_c", 0, 7, function(res) items = res.items end)
@@ -118,7 +126,7 @@ run_test("channel: agents show one status line, then their output; the rest is i
     h.lacks("Run x")
 
     h.done("mock_claude#01", "All fixed.")
-    assert_true(h.text():find("## mock_claude#01 · #r1 · %[log%]%b()\nDone in 0s\n\nAll fixed%.\n") ~= nil, h.text())
+    assert_true(h.text():find("## mock_claude#01 · #r1 · %[log%]%b()\nAll fixed%.\n") ~= nil, h.text())
     h.lacks("Let me look")
     assert_true(g.messages[2].text == "All fixed.", "others get the final output only: " .. g.messages[2].text)
 
@@ -214,6 +222,19 @@ run_test("channel: logs of finished tasks open after a restart", function()
       assert_true(vim.deep_equal(loaded, { "saved-1" }), "resume once: " .. vim.inspect(loaded))
       assert_true(rows[1] < rows[2], "each task has its place: " .. vim.inspect(rows))
 
+      -- Closed with :bdelete, it opens again, at once or later.
+      for _, wait in ipairs({ 0, 50 }) do
+        vim.cmd("bdelete")
+        vim.wait(wait)
+        vim.api.nvim_set_current_buf(h.v.buf)
+        vim.fn.search("^Second answer", "w")
+        vim.fn.search("^## mock_claude#01", "b")
+        assert_true(h.v:open_log_at_cursor(), "should be on a task")
+        assert_true(vim.api.nvim_buf_get_name(0) == url and vim.api.nvim_win_get_cursor(0)[1] == rows[2], "same place")
+        assert_true(vim.bo.buftype == "nofile" and vim.bo.buflisted and vim.fn.maparg("<CR>", "n") ~= "", "set up again")
+      end
+      assert_true(#loaded == 1, "the session goes on")
+
       vim.api.nvim_set_current_buf(h.v.buf)
       vim.fn.search("^## mock_codex#01", "w")
       h.notes = {}
@@ -222,6 +243,49 @@ run_test("channel: logs of finished tasks open after a restart", function()
     end)
     session_mod.new = orig_new
     assert_true(ok, tostring(err))
+  end)
+end)
+
+run_test("channel: a channel and a log closed with :bdelete open again", function()
+  with_group(function(h)
+    local view_mod = require("buffer-chat.view")
+    h.say("/add mock_claude one")
+    h.wait_prompt("mock_claude#01", 1)
+    local member = h.g.members["mock_claude#01"]
+    local log = h.v._logs[member]
+    local function open_log()
+      vim.api.nvim_set_current_buf(h.v.buf)
+      h.v:render_now()
+      vim.fn.search("^## mock_claude#01", "w")
+      vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+      assert_true(vim.api.nvim_get_current_buf() == log.buf, "log should open")
+    end
+    open_log()
+    log:append_prompt_text("log draft")
+    vim.cmd("bdelete")
+    vim.wait(30)
+    member:_on_event({ type = "assistant_delta", text = "written while closed" })
+    open_log()
+    assert_true(buf_text(0):find("written while closed", 1, true) and log:get_prompt_text() == "log draft", buf_text(0))
+    assert_true(vim.bo.buftype == "nofile" and not vim.bo.buflisted and vim.fn.maparg("<CR>", "n") ~= "", "log is set up")
+
+    h.v:append_prompt_text("draft\nof two lines")
+    vim.api.nvim_set_current_buf(h.v.buf)
+    vim.cmd("bdelete")
+    vim.wait(30)
+    h.done("mock_claude#01", " and done")
+    assert_true(bc.open_channel({ cwd = h.cwd }) == h.v and vim.api.nvim_get_current_buf() == h.v.buf, "same channel")
+    h.has("and done")
+    assert_true(h.v:get_prompt_text() == "draft\nof two lines", h.v:get_prompt_text())
+    assert_true(vim.bo.buftype == "nofile" and vim.bo.buflisted and vim.fn.exists(":BufferChatFiles") == 2, "channel is set up")
+    -- The text above the prompt is guarded again.
+    vim.bo.modifiable = true
+    vim.api.nvim_buf_set_lines(0, 0, 1, false, { "broken" })
+    wait_for(function() return not buf_text(0):find("broken", 1, true) end, 1000, "guard")
+
+    vim.cmd("bwipeout!")
+    vim.wait(30)
+    assert_true(h.v._closed and not view_mod.get(h.v.buf) and not vim.api.nvim_buf_is_valid(log.buf), "wiping out closes it")
   end)
 end)
 
@@ -242,12 +306,12 @@ run_test("channel: # on a title refers to the answer", function()
     wait_for(function() return (h.notes[1] or ""):find("no answer", 1, true) end, 1000, "explanation")
     h.done("mock_claude#01", "call it Foo")
 
-    -- A draft is continued, also from the status line.
+    -- A draft is continued.
     h.v:_set_prompt("/add mock_codex check")
-    local text = press("^Done in", "#please<Esc>")
+    local text = press("^## mock_claude#01", "#please<Esc>")
     assert_true(text == "/add mock_codex check #r1 please", text)
     vim.api.nvim_feedkeys(vim.keycode("<C-o>"), "xt", false)
-    assert_true(vim.api.nvim_get_current_line():find("^Done in") ~= nil, "should go back: " .. vim.api.nvim_get_current_line())
+    assert_true(vim.api.nvim_get_current_line():find("^## mock_claude#01") ~= nil, "should go back: " .. vim.api.nvim_get_current_line())
     h.v:submit()
     assert_true(h.wait_prompt("mock_codex#01", 1):find("call it Foo", 1, true) ~= nil, "the answer should be in the prompt")
     h.done("mock_codex#01", "fine")
@@ -762,9 +826,10 @@ run_test("titles: the user and each agent have their own color above Markdown hi
         if name:find("buffer", 1, true) then
           for _, m in ipairs(vim.api.nvim_buf_get_extmarks(h.v.buf, id, { row, 0 }, { row, -1 }, { details = true })) do
             local d = m[4]
+            if d.hl_eol then out.line = d.hl_group end
             if d.line_hl_group then out.line = d.line_hl_group end
-            if d.virt_text_pos == "overlay" and d.virt_text then out.icon = d.virt_text[1][1] end
-            if d.hl_group and m[3] == 0 then
+            if d.virt_text_pos == "overlay" and m[3] == 0 then out.icon = d.virt_text[1][1] end
+            if d.hl_group and m[3] == 0 and not d.hl_eol then
               out.text = d.hl_group
               assert_true(d.priority > vim.hl.priorities.treesitter, "title must be above treesitter")
             end
@@ -798,10 +863,169 @@ run_test("titles: the user and each agent have their own color above Markdown hi
     h.text()
     local shown = {}
     for _, d in ipairs(select(5, render.build_transcript(h.g))) do
-      if d.virt_text_pos == "inline" and vim.trim(d.virt_text[1][1]) ~= "" then
+      if d.virt_text_pos == "inline" and d.virt_text[1][1]:find("^ %(") then
         table.insert(shown, d.virt_text[1][1])
       end
     end
     assert_true(vim.deep_equal(shown, { " (mock_claude)" }), vim.inspect(shown))
+  end)
+end)
+
+run_test("channel: messages have bars, details at the right, and keys at the cursor", function()
+  with_group(function(h)
+    local function screen()
+      h.v:render_now()
+      vim.cmd("redraw!")
+      local out = {}
+      for row = 1, vim.o.lines do
+        local cells = {}
+        for col = 1, vim.o.columns do
+          cells[col] = vim.fn.screenstring(row, col)
+        end
+        out[row] = table.concat(cells)
+      end
+      return table.concat(out, "\n")
+    end
+    local function shows(pattern)
+      local text = screen()
+      assert_true(text:find(pattern) ~= nil, "missing: " .. pattern .. "\nin:\n" .. text)
+    end
+    local columns, lines = vim.o.columns, vim.o.lines
+    vim.o.columns, vim.o.lines = 120, 60
+    local ok, err = pcall(function()
+      vim.api.nvim_set_current_buf(h.v.buf)
+      shows("╭─ #main ─[^\n]*╮ *\n│ /add %w+ add an agent")
+      shows("│ On a title: ↵ log[^\n]*│ *\n╰─[^\n]*╯")
+
+      h.say("remember the tabs")
+      h.say("/add mock_claude:dev fix it")
+      h.wait_prompt("dev", 1)
+      local info = h.g:channel_info()
+      assert_true(info.running == 1 and info.agents[1].status == "running", vim.inspect(info))
+      vim.fn.search("^Thinking", "w")
+      h.v:_update_hint()
+      shows("<C%-c> cancel[^\n]*live · log ↗")
+      h.done("dev", ("word "):rep(40) .. "\n\nend")
+      -- The status line is gone, and the cursor is where it was.
+      assert_true(vim.startswith(vim.api.nvim_get_current_line(), "## dev · #r1"), vim.api.nvim_get_current_line())
+      shows("▎ [^\n]*dev %(mock_claude%) +↵ log · @ reply · # ref · [^\n]*recall   #r1 · %d+%.%ds · %d%d:%d%d · log ↗")
+      -- Also in the second screen line, and in empty ones.
+      shows("\n▎ word word[^\n]*\n▎ word word[^\n]*\n▎ +\n▎ end *\n")
+      shows("You  → dev +%d%d:%d%d")
+      shows("You +note · %d%d:%d%d")
+      vim.fn.search("^end", "w")
+      h.v:_update_hint()
+      assert_true(not screen():find("↵ log", 1, true), "no keys elsewhere")
+      -- In a narrow window the name stays, and details are left out.
+      vim.o.columns = 45
+      shows("dev %(mock_claude%) +#r1 · [^\n]*log ↗")
+      assert_true(h.g:channel_info().agents[1].status == "idle", "idle")
+    end)
+    vim.o.columns, vim.o.lines = columns, lines
+    assert_true(ok, tostring(err))
+  end)
+end)
+
+run_test("channel: mentions and the like are highlighted, also in the prompt", function()
+  local function tokens(text)
+    local lines = vim.split(text, "\n")
+    return vim.tbl_map(function(t)
+      return t.kind .. " " .. lines[t.line]:sub(t.col_start + 1, t.col_end) .. (t.name and (" " .. t.name) or "")
+    end, require("buffer-chat.group").tokens(lines, { "mock_claude#01", "dev" }))
+  end
+  local function check(text, want)
+    assert_true(vim.deep_equal(tokens(text), want), text .. ": " .. vim.inspect(tokens(text)))
+  end
+  check("@mock_claude#1 看 #r12, @all after:dev,mock_claude#01 go", { "mention @mock_claude#1 mock_claude#01", "ref #r12", "mention @all all", "dep after:dev,mock_claude#01" })
+  check("/add mock_agy:tester，mock_codex @tester", { "command /add", "mention mock_agy:tester tester", "mention mock_codex mock_codex", "mention @tester tester" })
+  check("/cancel @dev\n/usr/bin /address", { "command /cancel", "mention @dev dev" })
+  check("> @dev #r1\n`@dev` me@dev @dev/x x#r1 after:block\n```\n@dev\n```", {})
+
+  with_group(function(h)
+    h.say("/add mock_claude one")
+    h.wait_prompt("mock_claude#01", 1)
+    h.done("mock_claude#01", "A")
+    h.v:_set_prompt("@mock_claude#01 see #r1")
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = h.v.buf })
+    local ns, row, found = vim.api.nvim_get_namespaces()["buffer_chat_prompt"], h.v:_get_sep_row() + 2, {}
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(h.v.buf, ns, { row, 0 }, { row, -1 }, { details = true })) do
+      if m[4].hl_group then found[m[4].hl_group] = m[3] end
+    end
+    assert_true(vim.deep_equal(found, { BufferChatAgent1Mention = 0, BufferChatRef = 20 }), vim.inspect(found))
+  end)
+end)
+
+run_test("channel: is drawn again only when what it shows of an agent changes", function()
+  with_group(function(h)
+    h.say("/add mock_claude one")
+    h.wait_prompt("mock_claude#01", 1)
+    vim.wait(50)
+    local member, emitted = h.g.members["mock_claude#01"], {}
+    local on_change = h.g._on_change
+    h.g._on_change = function(reason)
+      emitted[#emitted + 1] = reason
+      on_change(reason)
+    end
+    local renders, render_now = 0, h.v.render_now
+    h.v.render_now = function(...)
+      renders = renders + 1
+      return render_now(...)
+    end
+    local function drawn(want_emitted, want_renders, what)
+      vim.wait(50)
+      assert_true(#emitted == want_emitted and renders == want_renders, string.format("%s: %s, %d renders", what, vim.inspect(emitted), renders))
+      emitted, renders = {}, 0
+    end
+    local function shows(text)
+      assert_true(buf_text(h.v.buf):find(text, 1, true) ~= nil, "missing: " .. text .. "\nin:\n" .. buf_text(h.v.buf))
+    end
+
+    member:_on_event({ type = "assistant_delta", text = "a" })
+    drawn(1, 1, "starts to write")
+    shows("Writing...")
+    for _ = 1, 20 do
+      member:_on_event({ type = "assistant_delta", text = "a" })
+      member:_on_event({ type = "usage", used = 10, size = 100 })
+    end
+    drawn(0, 0, "keeps writing")
+
+    member:_on_event({ type = "tool_call", id = "t1", title = "Bash: make", status = "in_progress" })
+    member:_on_event({ type = "tool_call", id = "t2", title = "Bash: ls", status = "in_progress" })
+    drawn(2, 1, "tools are drawn together")
+    shows("Bash: ls · 2 tool calls")
+    member:_on_event({ type = "tool_call", id = "t2", append_output = "x" })
+    member:_on_event({ type = "tool_call", id = "t2", raw_output = "xy" })
+    drawn(0, 0, "tool output")
+
+    -- Requests are there at once.
+    member:_on_event({ type = "permission", tool_call = { title = "Bash: rm x" }, options = {}, respond = function() end })
+    shows("### Permission Required")
+    h.g.pending_permissions[1]._auto_prompted = true
+    h.g:resolve_permission(h.g.pending_permissions[1], nil)
+    assert_true(not buf_text(h.v.buf):find("Permission Required", 1, true), "answered request should be gone")
+    h.done("mock_claude#01", "all good")
+    shows("all good")
+    shows("## mock_claude#01 · #r1")
+  end)
+end)
+
+run_test("usage changes the winbar without drawing the transcript", function()
+  with_group(function(h)
+    h.say("/add mock_claude one")
+    h.wait_prompt("mock_claude#01", 1)
+    vim.wait(50)
+    local member = h.g.members["mock_claude#01"]
+    local log = h.v._logs[member]
+    vim.api.nvim_win_set_buf(0, log.buf)
+    local renders, render_now = 0, log.render_now
+    log.render_now = function(...)
+      renders = renders + 1
+      return render_now(...)
+    end
+    member:_on_event({ type = "usage", used = 4321, size = 100000 })
+    assert_true(vim.wo.winbar:find("4.3k", 1, true) ~= nil, vim.wo.winbar)
+    vim.wait(50)
+    assert_true(renders == 0, "usage should not draw the transcript")
+    vim.api.nvim_win_set_buf(0, h.v.buf)
   end)
 end)

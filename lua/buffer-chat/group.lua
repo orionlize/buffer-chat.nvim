@@ -80,9 +80,12 @@ The user asked every agent the same thing (also %s), to get independent answers.
 ---@field first_id? string id of that block
 ---@field sent? boolean the prompt was handed to the CLI
 ---@field started_ns? integer
+---@field shown? string what the channel says about it while it is running
 ---@field turn_outcome? string how the last turn ended
 ---@field outcome? string "done", "failed", "cancelled", "stopped" or "dropped"; set when the task is over
 ---@field detail? string shown in the status line when the task is over
+---@field took? string how long it worked, shown in the title when it is done
+---@field ended_at? integer time of the answer
 ---@field output? string final output
 ---@field result? buffer_chat.GroupMessage the output as posted to the group
 ---@field files? buffer_chat.ChangedFile[]
@@ -613,6 +616,104 @@ function M.parse_mentions(text, topics, all_providers)
   return out, after, current, again, invalid, broadcast, add
 end
 
+local COMMANDS = { add = true, bots = true, cancel = true, channel = true, clear = true, handoff = true, recall = true, remove = true }
+
+---@class buffer_chat.Token
+---@field line integer index of the line
+---@field col_start integer 0-based
+---@field col_end integer exclusive
+---@field kind "mention"|"ref"|"dep"|"command"
+---@field name? string agent of a mention; "all" for everyone
+
+---@param lines string[]
+---@param topics string[]
+---@return buffer_chat.Token[]
+local function find_tokens(lines, topics)
+  local out = {}
+  local function add(line, from, to, kind, name)
+    out[#out + 1] = { line = line, col_start = from - 1, col_end = to - 1, kind = kind, name = name }
+  end
+  local masked, provider_names = M.mask_code(lines), M.names_by_length()
+  local added, known = {}, vim.list_slice(topics)
+  for i, line in ipairs(masked) do
+    added[i] = parse_add_line(line, provider_names)
+    vim.list_extend(known, added[i] and added[i].names or {})
+  end
+  local names = M.names_by_length(vim.tbl_filter(function(name)
+    return not is_everyone(name)
+  end, known))
+  for i, line in ipairs(masked) do
+    local pos = 1
+    local start, word, stop = line:match("^%s*()/(%a+)()")
+    if start and COMMANDS[word:lower()] and (stop > #line or line:match("^%s", stop)) then
+      add(i, start, stop, "command")
+      pos = stop
+      local list = added[i]
+      if list then
+        -- The names of the list, which are separated by commas or spaces.
+        local n = 0
+        local text = (" "):rep(stop - 1) .. line:sub(stop, list.len):gsub("，", ",  ")
+        for from, item, to in text:gmatch("()([^%s,]+)()") do
+          n = n + 1
+          add(i, from, to, "mention", list.names[n] or item)
+        end
+        pos = list.len + 1
+      end
+    elseif line:match("^%s*>") then
+      pos = #line + 1
+    end
+    while true do
+      local at = line:find("[@#a]", pos)
+      if not at then
+        break
+      end
+      pos = at + 1
+      local before, char = line:sub(at - 1, at - 1), line:sub(at, at)
+      if at > 1 and before:match(char == "#" and "[%w._%-@/#]" or "[%w._%-@/]") then
+        -- Part of a word, an address, or a path.
+      elseif char == "@" then
+        local name, len = leading_name(names, line:sub(at + 1))
+        if name and not line:match("^#%w", at + 1 + len) then
+          pos = at + 1 + len
+          add(i, at, pos, "mention", name)
+        end
+      elseif char == "#" then
+        local to = line:match("^#r%d+()", at)
+        if to and not continues_word(line:sub(to)) then
+          pos = to
+          add(i, at, to, "ref")
+        end
+      elseif line:sub(at, at + 5) == "after:" then
+        local list = M.parse_after_list(line:sub(at + 6), names)
+        if list.is_list then
+          pos = at + 6 + list.len
+          add(i, at, pos, "dep")
+        end
+      end
+    end
+  end
+  return out
+end
+
+local token_cache, token_cache_size = {}, 0
+
+---What a message has for the channel: mentions, references to answers, `after:`, and commands. This is only for
+---display, see parse_mentions().
+---@param lines string[]
+---@param topics string[]
+---@return buffer_chat.Token[]
+function M.tokens(lines, topics)
+  local key = table.concat(topics, " ") .. "\n" .. table.concat(config.provider_names(), " ") .. "\n" .. table.concat(lines, "\n")
+  if not token_cache[key] then
+    -- The transcript is rendered again and again while an agent works.
+    if token_cache_size >= 500 then
+      token_cache, token_cache_size = {}, 0
+    end
+    token_cache[key], token_cache_size = find_tokens(lines, topics), token_cache_size + 1
+  end
+  return token_cache[key]
+end
+
 ---@class buffer_chat.GroupOpts
 ---@field cwd string
 ---@field channel? string
@@ -905,6 +1006,7 @@ function Group:_show_message(msg)
       deps = {},
       outcome = msg.outcome or "done",
       detail = (msg.recalled and "Recalled" or msg.outcome and ("Turn " .. msg.outcome) or "Done") .. time,
+      ended_at = msg.time,
       output = not msg.recalled and msg.text or nil,
     },
   }
@@ -1077,6 +1179,14 @@ local function elapsed(started_ns)
   return string.format("%dh %02dm", math.floor(secs / 3600), math.floor(secs / 60) % 60)
 end
 
+---Like elapsed(), with tenths of a second for short times.
+---@param started_ns integer
+---@return string
+local function short_elapsed(started_ns)
+  local secs = (vim.uv.hrtime() - started_ns) / 1e9
+  return secs < 60 and string.format("%.1fs", secs) or elapsed(started_ns)
+end
+
 ---@param tasks buffer_chat.GroupTask[]
 ---@return string
 local function task_names(tasks)
@@ -1173,16 +1283,19 @@ end
 ---@return buffer_chat.Block
 local function status_block(task)
   local blk = { id = task.id, kind = "status", link = task.log_url or (task.member and task.member.log_url) }
+  blk.status = task.state == "over" and task.outcome or task.state
   if task.state == "running" then
     blk.active = true
     blk.started_ns = task.started_ns
     blk.text = progress(task)
+    task.shown = blk.text
   elseif task.state == "queued" then
     local deps, cancelled = open_deps(task), cancelled_deps(task)
     if is_held(task) then
       blk.text = "On hold while you edit the message"
     elseif #cancelled > 0 then
       local names = task_names(cancelled)
+      blk.status = "blocked"
       blk.text = string.format("Blocked: %s cancelled. Send a message to @%s to continue", names, (names:gsub(", ", ", @")))
     else
       blk.text = #deps > 0 and ("Waiting for " .. task_names(deps)) or "Queued"
@@ -1191,6 +1304,8 @@ local function status_block(task)
     blk.text = task.detail
     blk.level = (task.outcome == "failed" or task.outcome == "dropped") and "error" or nil
     blk.files = task.files
+    -- The title says the rest.
+    blk.hidden = task.outcome == "done" and task.output ~= nil
   end
   return blk
 end
@@ -1206,6 +1321,9 @@ function Group:_rebuild()
   for _, item in ipairs(self._items) do
     local task = item.task
     if not task then
+      if item.msg then
+        item.block.to, item.block.time = item.msg.to or {}, item.msg.time
+      end
       add(item.block)
     else
       add(status_block(task), task)
@@ -1221,6 +1339,33 @@ function Group:_rebuild()
   end
   self.blocks, self.turn_of, self.pending_permissions = blocks, turn_of, pending
   self.state = #pending > 0 and "permission" or (self:is_busy() and "busy" or "idle")
+end
+
+-- Changes of a member session that the channel shows at most in the status line of its task.
+local STATUS_ONLY = {
+  stream = true,
+  tool_stream = true,
+  tool = true,
+  plan = true,
+  usage = true,
+  notice = true,
+  info = true,
+  config = true,
+  toggle = true,
+}
+
+---Whether a change of a member session makes no difference in the channel. Agents write many tokens while their
+---status line stays the same, and drawing a long channel again for each of them is slow.
+---@param name string
+---@param member buffer_chat.Session
+---@param reason string
+---@return boolean
+function Group:_is_unseen(name, member, reason)
+  if not STATUS_ONLY[reason] then
+    return false
+  end
+  local task = self._running[name]
+  return not task or task.member ~= member or task.shown == progress(task)
 end
 
 ---@param reason string
@@ -1276,7 +1421,9 @@ function Group:_new_member(name, provider)
         end)
       end
       -- The group's own turn_end follows when the task is over.
-      self:_emit(reason == "turn_end" and "state" or reason)
+      if not self:_is_unseen(name, member, reason) then
+        self:_emit(reason == "turn_end" and "state" or reason)
+      end
     end,
     on_permission = function(blk)
       if not self._closed and self._on_permission then
@@ -1597,6 +1744,7 @@ function Group:_settle(name, member)
   end
 
   task.output, task.files = output, changed_files(task)
+  task.took, task.ended_at = short_elapsed(task.started_ns), os.time()
   local detail
   if outcome == "failed" then
     detail = "Failed: " .. (failure or "unknown error")
@@ -2888,17 +3036,33 @@ function Group:is_started()
   return not self._closed
 end
 
----@return string[]
-function Group:winbar_parts()
-  local parts = { "buffer-chat", "#" .. self.channel }
-  local names = vim.tbl_keys(self.members)
-  table.sort(names)
-  for _, name in ipairs(names) do
-    if self.members[name].state ~= "stopped" then
-      parts[#parts + 1] = name .. " " .. self.members[name].state
+---@class buffer_chat.ChannelInfo
+---@field agents { name: string, provider: string, status: "running"|"permission"|"waiting"|"blocked"|"idle"|"stopped" }[] oldest first
+---@field running integer
+---@field others integer number of other open channels
+
+---@return buffer_chat.ChannelInfo what the winbar shows
+function Group:channel_info()
+  local queued = {}
+  for _, task in ipairs(self._tasks) do
+    if task.state == "queued" and not queued[task.name] then
+      queued[task.name] = #cancelled_deps(task) > 0 and "blocked" or "waiting"
     end
   end
-  return parts
+  local agents = self:roster()
+  for _, agent in ipairs(agents) do
+    local member = self.members[agent.name]
+    if self._running[agent.name] then
+      agent.status = member and member.pending_permissions[1] and "permission" or "running"
+    else
+      agent.status = queued[agent.name] or (member and member:is_started() and "idle") or "stopped"
+    end
+  end
+  return {
+    agents = agents,
+    running = (self:task_counts()),
+    others = self._other_channels and #self._other_channels() or 0,
+  }
 end
 
 return M

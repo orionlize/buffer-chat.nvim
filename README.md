@@ -76,7 +76,7 @@ opts = {
 - `:BufferChatConfig` — Switch CLI config options (mode, model, effort, etc.)
 - `:BufferChatHandoff [provider] <goal>` — Continue in a new chat without compaction. The current agent drafts a prompt for the goal; the draft lands in the new chat's prompt area for you to edit and send. Without a provider, the current one is used. In a channel, it is `:BufferChatHandoff <channel> <goal>` and opens a new channel (see below).
 - `:BufferChatReview [provider] [focus]` — Have another provider check the last answer and any uncommitted changes. The review starts immediately in a new chat (see below).
-- `:BufferChatChannel [name]` — Open a channel of the current directory, by default `main` (see below)
+- `:BufferChatChannel [name]` — Open a channel of the current directory; without a name, choose or create one (see below)
 - `:BufferChatChannels` — Choose or create a channel
 - `:BufferChatNext` — Go to another chat that needs an answer, or that finished while it was not visible
 - `:BufferChatFiles` — List the files edited in a turn in the quickfix window
@@ -87,7 +87,7 @@ opts = {
 
 ### Channels
 
-A channel is a chat that you share with all configured providers. `:BufferChatChannel` opens the channel `main` of the working directory. Each directory has its own channels, and you can add more.
+A channel is a chat that you share with all configured providers. `:BufferChatChannel` lists the channels of the working directory to choose from, and `:BufferChatChannel main` opens the channel `main`. Each directory has its own channels, and you can add more.
 
 - `/add claude fix the test` opens a new topic, `claude#01`, with a new agent session and its own context, and gives it that task. The next `/add claude` opens `claude#02`. `/add claude` alone opens the topic without a task; its CLI starts with the first message. This also works in a provider's log.
 - `/add claude:reviewer check the parser` gives the new agent a name of its own. Use it like any other: `@reviewer`, `after:reviewer`, `/cancel reviewer`. It has no number, and `after:claude` includes it. Names can have letters (also `评审`), digits, `-`, and `_`, and are case-sensitive. Each is used once in a channel; names of providers, `all`, and `user` are not possible.
@@ -101,8 +101,9 @@ A channel is a chat that you share with all configured providers. `:BufferChatCh
 - On the title or status line of a task, press `@` for a quick reply: a small window opens, and `<CR>` sends the text to that topic (`@claude#01`). `<C-j>` starts a new line. `<Esc>` twice, `<C-c>`, or leaving the window closes it; unsent text is there again the next time. Your prompt is not touched.
 - In the same places, `#` adds a reference to the answer (`#r12`) at the end of your prompt, and you go on typing there. Your draft is kept, so `#` on several titles collects several answers; `<C-o>` in Normal mode goes back to the title. Everywhere else, `@` and `#` are the usual Vim commands.
 - A message without a mention is kept as a note. No provider is started.
-- Each task has one status line that is updated in place: current step, tool or wait, then the result. When the task is over, the provider's final output (what it wrote after its last tool call) appears below it. Open permission requests and questions are also shown until you answer them.
-- Everything else is in the provider's log, a separate buffer with the full session. Press `<CR>` or `gf` on the provider's title (`## claude#01 · #r12 · [log](...)`) to open it, `<C-o>` to go back. The cursor stays on the title while the status line below it is updated. The `buffer-chat://...` link is the name of that buffer, so `:edit` works too. A prompt sent from a log is posted to the channel for that session, and queued if it is busy; `<C-c>` there cancels only that session.
+- Each task has one status line below its title that is updated in place: current step, tool or wait. When the task is done, the provider's final output (what it wrote after its last tool call) takes its place, and the right side of the title shows the id, the duration, the number of edited files, and the time. The status line stays if the task failed, was cancelled, or has no output. Open permission requests and questions are also shown until you answer them.
+- With the cursor on one of your messages, or on the title or status line of a task, the title shows the keys that work there.
+- Everything else is in the provider's log, a separate buffer with the full session. Press `<CR>` or `gf` on the provider's title (`## claude#01 · #r12 · [log](...)` in the buffer, shown as `claude#01 … #r12 · log ↗`) to open it, `<C-o>` to go back. The cursor stays on the title while the status line below it is updated. The `buffer-chat://...` link is the name of that buffer, so `:edit` works too. A prompt sent from a log is posted to the channel for that session, and queued if it is busy; `<C-c>` there cancels only that session.
 - The logs of finished tasks can still be opened after a restart of Neovim. The provider's saved session is then resumed as a separate chat: prompts you send there do not go to the channel. The buffer exists once you have opened it with `<CR>` or `gf`; `:edit` does not work before that. Answers saved by versions without this feature have no link.
 - A topic sees its own messages, your notes, the answers you refer to, and the outputs it waited for with `after:`. It does not see other topics, but is told what the others are working on right now and where the full chat is saved, in case the task needs it. If the notes are too long, older ones are left out.
 - Topics keep their numbers and sessions after a restart of Neovim: `@claude#01` resumes the saved CLI session. If the CLI no longer has it, a new session gets the messages of the topic instead.
@@ -122,7 +123,7 @@ A channel is a chat that you share with all configured providers. `:BufferChatCh
 
 Several channels keep different kinds of work in one project apart, for example requirements, development, and review:
 
-- `/channel review` opens the channel `review` in the current window, and creates it if there is none. `/channel` alone, or `:BufferChatChannels`, lists the channels with what is going on in them: running and waiting tasks, open questions, and new answers. `main` has the messages of the earlier group chat.
+- `/channel review` opens the channel `review` in the current window, and creates it if there is none. `/channel` alone, `:BufferChatChannel` without a name, or `:BufferChatChannels` lists the channels with what is going on in them: running and waiting tasks, open questions, and new answers. `main` has the messages of the earlier group chat.
 - Each channel is a chat of its own, with its own messages, notes, topics, and answer ids: `claude#01` in `review` is not the `claude#01` in `main`. `@`, `after:`, `#r12`, `/cancel`, `/recall`, `/remove`, `<C-c>`, and `/clear` work only within a channel. To take work to another channel, use `/handoff`.
 - `/handoff review check the new parser` starts the channel `review` from this one. An agent of this channel drafts the first message for that goal, with the decisions, state, and files that matter; `review` opens right away, and the draft lands in its prompt for you to edit and send. Nothing is sent there before that. If the channel exists already, the draft is added to your unsent prompt there.
   - The topic that answered last writes the draft. Mention another one to choose it: `/handoff review @claude#02 check the new parser`. In a provider's log, it is that provider's topic. If the topic is busy, the request is queued.
@@ -156,7 +157,9 @@ While `agy` waits for a permission answer, your message is held and sent once yo
 
 Permission requests for file edits show a diff against the file on disk. If an edit cannot be matched to the file, only the changed snippets are shown.
 
-`<localleader>R` rejects with a reason. `claude` gets it with the rejection and `agy` as a message during the turn; `codex` gets it as the next prompt when the turn ends. If you cancel the turn first, the reason is not sent.
+Press `<localleader>p` to reopen a dismissed permission picker or open it when `auto_prompt_permissions = false`. To bind individual actions, set `allow_once`, `allow_always`, `reject` or `reject_reason` in `opts.keymaps`.
+
+Choose **Reject with reason...** to explain a rejection. `claude` gets it with the rejection and `agy` as a message during the turn; `codex` gets it as the next prompt when the turn ends. If you cancel the turn first, the reason is not sent.
 
 ### After a turn
 
@@ -227,15 +230,11 @@ completion = {
 | `n` | `i` | Jump to prompt and enter Insert mode (when in transcript) |
 | `n` | `za` | Toggle Thought/Tool block at cursor |
 | `n` | `<C-c>` | Cancel active turn (channel: the task at the cursor, or all) |
-| `n` | `<localleader>a` | Allow permission once |
-| `n` | `<localleader>A` | Allow permission always |
-| `n` | `<localleader>r` | Reject permission |
-| `n` | `<localleader>R` | Reject permission and tell the agent why |
 | `n` | `<localleader>p` | Pick permission response |
-| `n` | `<localleader>c` | Switch config option (mode, model, effort, etc.) |
+| `n` | `<localleader>c` | Chat or agent log: switch config option (mode, model, effort, etc.) |
 | `n` | `<localleader>s` | Stop session subprocess |
 | `n` | `<localleader>h` | Hand off to a new chat (asks for the goal), or from a channel to a new channel (asks for its name too) |
-| `n` | `<localleader>v` | Review the last answer with another provider |
+| `n` | `<localleader>v` | Single chat only: review the last answer with another provider |
 | `x` | `<localleader>q` | Quote the selected transcript text in the prompt with a comment; repeat to collect several |
 | `n` | `<localleader>f` | List the files edited in the turn at the cursor, or in the last one, in the quickfix window |
 | `n` | `<localleader>e` | Channel: edit the message at the cursor while an agent has not started on it |
@@ -249,7 +248,9 @@ completion = {
 
 ## Highlights
 
-Your messages have a background over the whole message. Every title has an avatar: a person for you, and an icon of the provider for agents (`✦` agy, `✻` claude, `⬢` codex). If an agent has a name of its own, the provider is shown after it: `developer (claude)`. Each agent of the channel has a color, by order of appearance; the colors repeat after six agents. Avatars are only drawn over the `##`, which stays in the buffer.
+Each message has a bar in the color of its author at the left, and yours also have a light background. In channels and their logs, mentions, `#r12`, `after:`, and commands are highlighted in messages and while you type. The winbar of a channel shows up to four agents, busy ones first: a spinner (working), `▲` (needs your answer), `◷` (waiting), `⊘` (blocked), `●` (idle), or `○` (not running).
+
+Every title has an avatar: a person for you, and an icon of the provider for agents (`✦` agy, `✻` claude, `⬢` codex). If an agent has a name of its own, the provider is shown after it: `developer (claude)`. Each agent of the channel has a color, by order of appearance; the colors repeat after six agents. Avatars are only drawn over the `##`, which stays in the buffer.
 
 The person needs a [Nerd Font](https://www.nerdfonts.com). Any icon or emoji of one or two cells works instead:
 
@@ -259,7 +260,7 @@ opts = {
 }
 ```
 
-The colors come from the color scheme. To change them, define `BufferChatUser` and `BufferChatAgent1` to `BufferChatAgent6` (titles), or the same names with `Line` (backgrounds) or `Avatar` at the end.
+The colors come from the color scheme. To change them, define `BufferChatUser` and `BufferChatAgent1` to `BufferChatAgent6` (titles), or the same names with `Line` (backgrounds), `Avatar`, or `Mention` at the end. Others are `BufferChatMention`, `BufferChatMentionAll`, `BufferChatRef`, `BufferChatDep`, `BufferChatCmd`, `BufferChatMeta` (right side of titles), and `BufferChatActionHint` (keys in titles).
 
 ## Testing
 

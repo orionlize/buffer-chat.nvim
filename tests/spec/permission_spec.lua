@@ -401,7 +401,7 @@ run_test("permission requests auto-popup in chat buffer, on BufEnter, on queue, 
     next_choice = function(items, on_choice)
       on_choice(items[1])
     end
-    permission.respond(v.session, "select")
+    vim.api.nvim_feedkeys(vim.keycode("<localleader>p"), "xt", false)
     assert_true(calls == 2 and resolved_1 == "allow_once", "manual select should resolve dismissed permission")
     assert_true(#v.session.pending_permissions == 0, "pending permissions should be empty after resolve")
 
@@ -543,8 +543,11 @@ run_test("permission requests show file changes as a diff", function()
   v:render_now()
   local text = buf_text(v.buf)
   local card = text:sub((assert(text:find("### Permission Required", 1, true))))
-  for _, want in ipairs({ "```diff", "+THREE", "+new line", "/extra", "reject with reason" }) do
+  for _, want in ipairs({ "```diff", "+THREE", "+new line", "/extra", "Action: <localleader>p select" }) do
     assert_true(card:find(want, 1, true) ~= nil, "card misses " .. want .. "\n" .. card)
+  end
+  for _, key in ipairs({ "a", "A", "r", "R" }) do
+    assert_true(vim.fn.maparg(vim.keycode("<localleader>" .. key), "n") == "", "unexpected permission map " .. key)
   end
   assert_true(card:find("itemId", 1, true) == nil, "raw JSON should be replaced by the diff")
 

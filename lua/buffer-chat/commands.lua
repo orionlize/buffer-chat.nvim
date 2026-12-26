@@ -469,7 +469,11 @@ function M.register()
   })
 
   vim.api.nvim_create_user_command("BufferChatChannel", function(opts)
-    view_mod.open_channel({ channel = opts.args })
+    if vim.trim(opts.args) == "" then
+      view_mod.select_channel()
+    else
+      view_mod.open_channel({ channel = opts.args })
+    end
   end, {
     nargs = "?",
     complete = function(lead)
@@ -480,7 +484,7 @@ function M.register()
         return vim.startswith(name, lead)
       end, names)
     end,
-    desc = "Open a channel of the current directory (:BufferChatChannel [name])",
+    desc = "Open a channel of the current directory, or choose one (:BufferChatChannel [name])",
   })
 
   vim.api.nvim_create_user_command("BufferChatChannels", function()
