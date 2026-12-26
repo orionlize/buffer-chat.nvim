@@ -1,8 +1,8 @@
 local t = require("helpers")
-local bc = require("buffer-chat")
-local drivers = require("buffer-chat.drivers")
-local permission = require("buffer-chat.permission")
-local util = require("buffer-chat.util")
+local bc = require("huddle")
+local drivers = require("huddle.drivers")
+local permission = require("huddle.permission")
+local util = require("huddle.util")
 
 local root = t.root
 local assert_true = t.assert_true
@@ -310,7 +310,7 @@ run_test("codex driver syncs proposedExecpolicyAmendment and proposedNetworkPoli
   assert_true(replied and replied.decision == "acceptForSession", "expected acceptForSession decision")
 
   -- 4. bc.approve("allow_always") resolves pending permission via allow_always
-  local cfg_mod = require("buffer-chat.config")
+  local cfg_mod = require("huddle.config")
   local orig_auto_perm = cfg_mod.options.auto_prompt_permissions
   cfg_mod.options.auto_prompt_permissions = false
   local v = bc.open({ provider = "mock_codex", cwd = root })
@@ -331,7 +331,7 @@ run_test("codex driver syncs proposedExecpolicyAmendment and proposedNetworkPoli
 end)
 
 run_test("permission requests auto-popup in chat buffer, on BufEnter, on queue, and respect dismiss and config", function()
-  local cfg_mod = require("buffer-chat.config")
+  local cfg_mod = require("huddle.config")
   assert_true(cfg_mod.options.auto_prompt_permissions == true, "auto_prompt_permissions should default to true")
 
   local orig_select = vim.ui.select
@@ -387,7 +387,7 @@ run_test("permission requests auto-popup in chat buffer, on BufEnter, on queue, 
       return calls == 1
     end, 2000, "permission auto-popup on BufEnter")
     assert_true(last_prompt == "Permission: run_command: echo hello", "unexpected formatted permission prompt: " .. tostring(last_prompt))
-    assert_true(last_kind == "buffer_chat_permission", "expected buffer_chat_permission kind")
+    assert_true(last_kind == "huddle_permission", "expected huddle_permission kind")
     assert_true(#v.session.pending_permissions == 1 and resolved_1 == nil, "dismissed permission should remain pending")
 
     vim.api.nvim_set_current_buf(other_buf)
@@ -478,7 +478,7 @@ run_test("permission requests auto-popup in chat buffer, on BufEnter, on queue, 
 end)
 
 run_test("permission requests show file changes as a diff", function()
-  local changes = require("buffer-chat.changes")
+  local changes = require("huddle.changes")
   local dir = vim.fn.tempname()
   vim.fn.mkdir(dir, "p")
   local function write(name, text)
@@ -524,7 +524,7 @@ run_test("permission requests show file changes as a diff", function()
   assert_true(first({ item("a.lua", { diff = "@@ -2 +2 @@\n-wrong\n+x\n" }) }).after == nil, "stale unified diff")
 
   -- Through the real event flow: codex sends the changes with the tool call, not with the approval.
-  local cfg = require("buffer-chat.config")
+  local cfg = require("huddle.config")
   local auto = cfg.options.auto_prompt_permissions
   cfg.options.auto_prompt_permissions = false
   local v = bc.open({ provider = "mock_codex", cwd = dir })
@@ -560,7 +560,7 @@ run_test("rejecting with a reason tells the agent why", function()
   local orig_input = vim.ui.input
   local answer
   vim.ui.input = function(_, cb) cb(answer) end
-  local session_mod = require("buffer-chat.session")
+  local session_mod = require("huddle.session")
 
   local function setup(name, driver)
     local s = session_mod.new(name, { adapter = "claude", cmd = { "true" } }, { cwd = root, on_change = function() end })

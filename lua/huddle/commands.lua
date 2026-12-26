@@ -1,8 +1,8 @@
-local config = require("buffer-chat.config")
-local drivers = require("buffer-chat.drivers")
-local providers = require("buffer-chat.providers")
-local util = require("buffer-chat.util")
-local view_mod = require("buffer-chat.view")
+local config = require("huddle.config")
+local drivers = require("huddle.drivers")
+local providers = require("huddle.providers")
+local util = require("huddle.util")
+local view_mod = require("huddle.view")
 
 local M = {}
 
@@ -340,11 +340,11 @@ end
 local function insert_ref(opts)
   local view = view_mod.current_or_last()
   if not view then
-    util.notify("no active buffer-chat buffer", vim.log.levels.WARN)
+    util.notify("no active huddle buffer", vim.log.levels.WARN)
     return
   end
   local path = vim.api.nvim_buf_get_name(0)
-  if path == "" then
+  if path == "" or vim.bo.buftype ~= "" then
     util.notify("current buffer has no file path", vim.log.levels.WARN)
     return
   end
@@ -357,153 +357,90 @@ local function insert_ref(opts)
   util.notify("inserted reference " .. ref, vim.log.levels.INFO)
 end
 
----@param buf integer
-function M.register_buffer(buf)
-  vim.api.nvim_buf_create_user_command(buf, "BufferChatSend", function()
-    local view = view_mod.get(vim.api.nvim_get_current_buf())
-    if not view then
-      util.notify("not in a buffer-chat buffer", vim.log.levels.WARN)
-      return
-    end
-    view:submit()
-  end, { desc = "Send prompt in current buffer-chat buffer" })
+---@return string? working directory of the current chat, if the cursor is in one
+local function chat_cwd()
+  local view = view_mod.get(vim.api.nvim_get_current_buf())
+  return view and view.session.cwd or nil
+end
 
-  vim.api.nvim_buf_create_user_command(buf, "BufferChatStop", function()
-    local view = view_mod.current_or_last()
-    if view then
-      view.session:stop()
-    end
-  end, { desc = "Stop the CLI subprocess for the current/last chat buffer" })
-
-  vim.api.nvim_buf_create_user_command(buf, "BufferChatConfig", function(opts)
-    local view = view_mod.current_or_last()
-    if view then
-      local target = opts.args ~= "" and opts.args or nil
-      view:select_config(target)
-    end
-  end, {
-    nargs = "?",
-    complete = function(lead)
-      local choices = { "mode", "model", "effort" }
-      local matches = {}
-      for _, c in ipairs(choices) do
-        if c:sub(1, #lead) == lead then
-          matches[#matches + 1] = c
-        end
-      end
-      return matches
+---Every other first argument is the name of a channel.
+---@type table<string, { run: fun(args: string[], opts: table), complete?: fun(lead: string): string[] }>
+local SUBCOMMANDS = {
+  chat = {
+    run = function(args)
+      view_mod.open({ provider = args[1] })
     end,
-    desc = "Switch CLI config options (mode, model, effort, etc.) for the current/last chat buffer",
-  })
+    complete = complete_providers,
+  },
+  resume = {
+    run = function(args)
+      resume_session(args[1], args[2])
+    end,
+    complete = complete_providers,
+  },
+  next = {
+    run = function()
+      view_mod.goto_waiting()
+    end,
+  },
+  ref = {
+    run = function(_, opts)
+      insert_ref(opts)
+    end,
+  },
+  log = {
+    run = function()
+      local path = config.options.log_file
+      if not path or path == "" then
+        util.notify("debug logging is disabled (set config.log_file in setup())", vim.log.levels.INFO)
+        return
+      end
+      vim.cmd.edit(vim.fn.fnameescape(path))
+    end,
+  },
+}
 
-  vim.api.nvim_buf_create_user_command(buf, "BufferChatToolOutput", function()
-    local view = view_mod.get(vim.api.nvim_get_current_buf())
-    if not view then
-      util.notify("not in a buffer-chat buffer", vim.log.levels.WARN)
-      return
-    end
-    view:open_tool_output_at_cursor()
-  end, { desc = "Open full untruncated output for the tool block at cursor" })
-
-  local function complete_first_provider(lead, cmdline)
-    if cmdline:match("^%S+%s+%S*$") then
-      return complete_providers(lead)
-    end
+---@param lead string
+---@param cmdline string
+---@param pos integer
+---@return string[]
+local function complete(lead, cmdline, pos)
+  local before = cmdline:sub(1, pos):match("%a+%s+(.*)$") or ""
+  local args = vim.split(before:sub(1, #before - #lead), "%s+", { trimempty = true })
+  if #args == 1 then
+    local sub = SUBCOMMANDS[args[1]]
+    return sub and sub.complete and sub.complete(lead) or {}
+  elseif #args > 1 then
     return {}
   end
-
-  vim.api.nvim_buf_create_user_command(buf, "BufferChatHandoff", function(opts)
-    require("buffer-chat.relay").handoff(opts.args)
-  end, {
-    nargs = "*",
-    complete = function(lead, cmdline)
-      local view = view_mod.get(buf)
-      if view and (view._group or view._log_of) then
-        -- The first word is the name of a channel.
-        return {}
-      end
-      return complete_first_provider(lead, cmdline)
-    end,
-    desc = "Draft a prompt for a new chat from this one (:BufferChatHandoff [provider] <goal>, in a channel <channel> <goal>)",
-  })
-
-  vim.api.nvim_buf_create_user_command(buf, "BufferChatReview", function(opts)
-    require("buffer-chat.relay").review(opts.args)
-  end, {
-    nargs = "*",
-    complete = complete_first_provider,
-    desc = "Have another provider review the last answer (:BufferChatReview [provider] [focus])",
-  })
-
-  vim.api.nvim_buf_create_user_command(buf, "BufferChatRef", insert_ref, {
-    range = true,
-    desc = "Insert @path or @path:L1-L2 reference into the active buffer-chat prompt",
-  })
+  local names = vim.tbl_keys(SUBCOMMANDS)
+  table.sort(names)
+  for _, channel in ipairs(view_mod.channels(chat_cwd())) do
+    if not SUBCOMMANDS[channel.name] then
+      names[#names + 1] = channel.name
+    end
+  end
+  return vim.tbl_filter(function(name)
+    return vim.startswith(name, lead)
+  end, names)
 end
 
 function M.register()
-  vim.api.nvim_create_user_command("BufferChat", function(opts)
-    local provider = opts.args ~= "" and opts.args or nil
-    view_mod.open({ provider = provider })
-  end, {
-    nargs = "?",
-    complete = complete_providers,
-    desc = "Open a new buffer-chat CLI session in the current window",
-  })
-
-  vim.api.nvim_create_user_command("BufferChatResume", function(opts)
-    local parts = opts.fargs or {}
-    local provider = parts[1] ~= "" and parts[1] or nil
-    local session_id = parts[2] ~= "" and parts[2] or nil
-    resume_session(provider, session_id)
+  vim.api.nvim_create_user_command("Huddle", function(opts)
+    local sub = SUBCOMMANDS[opts.fargs[1]]
+    if sub then
+      sub.run(vim.list_slice(opts.fargs, 2), opts)
+    elseif #opts.fargs == 0 then
+      view_mod.select_channel(chat_cwd())
+    else
+      view_mod.open_channel({ cwd = chat_cwd(), channel = opts.args })
+    end
   end, {
     nargs = "*",
-    complete = function(lead, cmdline)
-      local args = vim.split(cmdline, "%s+", { trimempty = true })
-      if #args <= 1 or (#args == 2 and cmdline:sub(-1) ~= " ") then
-        return complete_providers(lead)
-      end
-      return {}
-    end,
-    desc = "Resume a saved CLI session (:BufferChatResume [provider] [session_id])",
+    range = true,
+    complete = complete,
+    desc = "Open or choose a channel (:Huddle [channel]), or run chat, resume, next, ref, or log",
   })
-
-  vim.api.nvim_create_user_command("BufferChatChannel", function(opts)
-    if vim.trim(opts.args) == "" then
-      view_mod.select_channel()
-    else
-      view_mod.open_channel({ channel = opts.args })
-    end
-  end, {
-    nargs = "?",
-    complete = function(lead)
-      local names = vim.tbl_map(function(channel)
-        return channel.name
-      end, view_mod.channels())
-      return vim.tbl_filter(function(name)
-        return vim.startswith(name, lead)
-      end, names)
-    end,
-    desc = "Open a channel of the current directory, or choose one (:BufferChatChannel [name])",
-  })
-
-  vim.api.nvim_create_user_command("BufferChatChannels", function()
-    local view = view_mod.get(vim.api.nvim_get_current_buf())
-    view_mod.select_channel(view and view.session.cwd or nil)
-  end, { desc = "Choose or create a channel of the current directory" })
-
-  vim.api.nvim_create_user_command("BufferChatNext", function()
-    view_mod.goto_waiting()
-  end, { desc = "Go to a chat that needs an answer or has finished" })
-
-  vim.api.nvim_create_user_command("BufferChatLog", function()
-    local path = config.options.log_file
-    if not path or path == "" then
-      util.notify("debug logging is disabled (set config.log_file in setup())", vim.log.levels.INFO)
-      return
-    end
-    vim.cmd.edit(vim.fn.fnameescape(path))
-  end, { desc = "Open buffer-chat CLI debug log" })
 end
 
 M.resume = resume_session

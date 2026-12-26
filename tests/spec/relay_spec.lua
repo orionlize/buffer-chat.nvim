@@ -1,5 +1,5 @@
 local t = require("helpers")
-local bc = require("buffer-chat")
+local bc = require("huddle")
 
 local mock_cli = t.mock_cli
 local assert_true = t.assert_true
@@ -7,8 +7,22 @@ local wait_for = t.wait_for
 local buf_text = t.buf_text
 local run_test = t.run_test
 
+local function submit(view, text)
+  view:clear_prompt()
+  view:append_prompt_text(text)
+  view:submit()
+end
+
+---Send a `/handoff` and wait for the new chat.
+local function handoff(src, args)
+  submit(src, "/handoff " .. args)
+  assert_true(src:get_prompt_text() == "", "the command leaves the prompt")
+  wait_for(function() return vim.api.nvim_get_current_buf() ~= src.buf end, 5000, "new chat")
+  return require("huddle.view").get(vim.api.nvim_get_current_buf())
+end
+
 run_test("handoff drafts in the source chat and fills the new chat without sending", function()
-  local relay = require("buffer-chat.relay")
+  local relay = require("huddle.relay")
   local p, rest = relay._parse_args("mock_codex run phase 100%")
   assert_true(p == "mock_codex" and rest == "run phase 100%", "provider should be split from goal")
   p, rest = relay._parse_args("run phase one")
@@ -18,13 +32,15 @@ run_test("handoff drafts in the source chat and fills the new chat without sendi
 
   local src = bc.open({ provider = "mock_claude" })
   wait_for(function() return src.session.state == "idle" end, 5000, "source ready")
-  vim.cmd("BufferChatHandoff mock_codex too early")
+  submit(src, "/handoff mock_codex too early")
+  vim.wait(50)
   assert_true(vim.api.nvim_get_current_buf() == src.buf, "handoff needs an answer first")
+  assert_true(src:get_prompt_text() == "/handoff mock_codex too early", "a refused command stays in the prompt")
+  src:clear_prompt()
   src.session:send_prompt("hello")
   wait_for(function() return not src.session:is_busy() end, 5000, "source answered")
 
-  vim.cmd("BufferChatHandoff mock_codex run phase 100%")
-  local dst = require("buffer-chat.view").get(vim.api.nvim_get_current_buf())
+  local dst = handoff(src, "mock_codex run phase 100%")
   assert_true(dst and dst ~= src and dst.session.provider_name == "mock_codex", "new chat should open")
   assert_true(dst.session.cwd == src.session.cwd, "handoff should keep cwd")
   wait_for(function() return dst:get_prompt_text() == "Claude reply done!" end, 5000, "draft in prompt")
@@ -37,8 +53,7 @@ run_test("handoff drafts in the source chat and fills the new chat without sendi
 
   -- Without a provider, the source chat's provider is used, not default_provider.
   vim.api.nvim_set_current_buf(src.buf)
-  vim.cmd("BufferChatHandoff keep going")
-  local same = require("buffer-chat.view").get(vim.api.nvim_get_current_buf())
+  local same = handoff(src, "keep going")
   assert_true(same ~= src and same.session.provider_name == "mock_claude", "handoff should default to the source provider")
   wait_for(function() return same:get_prompt_text() == "Claude reply done!" end, 5000, "same-provider draft")
   vim.api.nvim_buf_delete(same.buf, { force = true })
@@ -47,19 +62,25 @@ run_test("handoff drafts in the source chat and fills the new chat without sendi
   vim.api.nvim_set_current_buf(src.buf)
   local orig = src.session.driver.send_prompt
   src.session.driver.send_prompt = function(_, _, cb) cb({ message = "boom" }, nil) end
-  vim.cmd("BufferChatHandoff mock_codex go")
+  local failed_dst = handoff(src, "mock_codex go")
   src.session.driver.send_prompt = orig
-  local failed_dst = require("buffer-chat.view").get(vim.api.nvim_get_current_buf())
   assert_true(failed_dst:get_prompt_text() == "", "failed handoff must not insert text")
-  if failed_dst ~= src then
-    vim.api.nvim_buf_delete(failed_dst.buf, { force = true })
-  end
+  vim.api.nvim_buf_delete(failed_dst.buf, { force = true })
+
+  -- The key asks for the goal.
+  vim.api.nvim_set_current_buf(src.buf)
+  local orig_input = vim.ui.input
+  vim.ui.input = function(_, cb) cb("by key") end
+  vim.api.nvim_feedkeys(vim.keycode("<localleader>h"), "xt", false)
+  wait_for(function() return vim.api.nvim_get_current_buf() ~= src.buf end, 5000, "chat from the key")
+  vim.ui.input = orig_input
+  vim.api.nvim_buf_delete(0, { force = true })
   vim.api.nvim_buf_delete(src.buf, { force = true })
 end)
 
 run_test("review sends the last exchange to a restricted reviewer", function()
-  local config = require("buffer-chat.config")
-  local views = require("buffer-chat.view")
+  local config = require("huddle.config")
+  local views = require("huddle.view")
   assert_true(config.defaults.review_provider == "claude", "claude should review by default")
   local default_reviewer = config.options.review_provider
   local modes = { mock_codex = "read-only", mock_claude = "manual", mock_agy = "default" }
@@ -72,7 +93,7 @@ run_test("review sends the last exchange to a restricted reviewer", function()
     src.session:send_prompt("original request")
     wait_for(function() return not src.session:is_busy() end, 5000, "source answered")
     config.options.review_provider = provider
-    vim.cmd("BufferChatReview check races")
+    vim.api.nvim_feedkeys(vim.keycode("<localleader>v"), "xt", false)
     config.options.review_provider = default_reviewer
     local dst = views.get(vim.api.nvim_get_current_buf())
     assert_true(dst ~= src and dst.session.provider_name == provider, "reviewer should open: " .. provider)
@@ -88,32 +109,28 @@ run_test("review sends the last exchange to a restricted reviewer", function()
       return #dst.session.input_history == 1 and not dst.session:is_busy()
     end, 5000, "review sent by " .. provider)
     local sent = dst.session.input_history[1]
-    for _, want in ipairs({ "Focus on: check races", "> original request", "> Claude reply done!" }) do
+    for _, want in ipairs({ "> original request", "> Claude reply done!" }) do
       assert_true(sent:find(want, 1, true) ~= nil, "review prompt should contain " .. want)
     end
     assert_true(dst:get_prompt_text() == "", "prompt should be cleared after sending")
     assert_true(config.options.providers[provider].initial_mode == nil, "user config must not change")
     vim.api.nvim_buf_delete(dst.buf, { force = true })
 
-    -- false asks, and an explicit provider wins over the configured one.
+    -- false asks.
     vim.api.nvim_set_current_buf(src.buf)
     local orig_select, asked = vim.ui.select, nil
     vim.ui.select = function(items) asked = items end
     config.options.review_provider = false
-    vim.cmd("BufferChatReview")
+    vim.api.nvim_feedkeys(vim.keycode("<localleader>v"), "xt", false)
     vim.ui.select = orig_select
     config.options.review_provider = default_reviewer
     assert_true(asked and not vim.tbl_contains(asked, "mock_claude"), "false should ask among other providers")
-    vim.cmd("BufferChatReview " .. provider)
-    local named = views.get(vim.api.nvim_get_current_buf())
-    assert_true(named ~= src and named.session.provider_name == provider, "named provider should win")
-    vim.api.nvim_buf_delete(named.buf, { force = true })
     vim.api.nvim_buf_delete(src.buf, { force = true })
   end
 end)
 
 run_test("messages sent mid-turn reach the agent and the turn ends once", function()
-  local config = require("buffer-chat.config")
+  local config = require("huddle.config")
   config.options.providers.mock_claude_steer = {
     adapter = "claude",
     cmd = { "python3", "-u", mock_cli, "claude", "--replay-user-messages" },

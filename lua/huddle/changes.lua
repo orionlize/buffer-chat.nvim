@@ -1,12 +1,12 @@
 ---Turns the edits in a permission request into reviewable before/after changes.
-local util = require("buffer-chat.util")
+local util = require("huddle.util")
 
 local M = {}
 
 local MAX_FILE_BYTES = 2 * 1024 * 1024
 local text_diff = (vim.text and vim.text.diff) or vim.diff
 
----@class buffer_chat.Change
+---@class huddle.Change
 ---@field path string path shown to the user
 ---@field after? string full file after the edit; nil when it could not be computed
 ---@field items table[] diff items for rendering
@@ -130,7 +130,7 @@ end
 
 ---@param items? table[] tool content; entries that are not diffs are ignored
 ---@param cwd? string
----@return buffer_chat.Change[]? nil when there is nothing to review
+---@return huddle.Change[]? nil when there is nothing to review
 function M.build(items, cwd)
   local groups, by_file = {}, {}
   for _, item in ipairs(type(items) == "table" and items or {}) do
@@ -181,7 +181,7 @@ function M.build(items, cwd)
   return #out > 0 and out or nil
 end
 
----@class buffer_chat.ChangedFile
+---@class huddle.ChangedFile
 ---@field path string path shown to the user
 ---@field file string absolute path
 ---@field items table[]
@@ -238,10 +238,10 @@ local function each_changed_line(diff, fn)
 end
 
 ---Files edited by completed edit tools. Files changed by shell commands are not known here.
----@param blocks buffer_chat.Block[]
+---@param blocks huddle.Block[]
 ---@param first integer
 ---@param cwd? string
----@return buffer_chat.ChangedFile[]
+---@return huddle.ChangedFile[]
 function M.edited_files(blocks, first, cwd)
   local files, by_file = {}, {}
   for i = first, #blocks do
@@ -279,7 +279,7 @@ function M.edited_files(blocks, first, cwd)
 end
 
 ---Quickfix entries, one per changed place, located in the files as they are now.
----@param files buffer_chat.ChangedFile[]
+---@param files huddle.ChangedFile[]
 ---@return table[]
 function M.quickfix_items(files)
   local out = {}
@@ -313,7 +313,7 @@ function M.quickfix_items(files)
 end
 
 ---Reload clean buffers of the edited files, and mark files with unsaved changes in Neovim.
----@param files buffer_chat.ChangedFile[]
+---@param files huddle.ChangedFile[]
 function M.sync_buffers(files)
   for _, entry in ipairs(files) do
     for _, buf in ipairs(vim.api.nvim_list_bufs()) do

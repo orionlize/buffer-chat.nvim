@@ -1,7 +1,7 @@
 ---Setup and helpers shared by the specs.
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 
-local bc = require("buffer-chat")
+local bc = require("huddle")
 
 local mock_cli = root .. "/tests/mock_cli_servers.py"
 local log_file = vim.fn.tempname() .. ".log"
@@ -72,7 +72,7 @@ bc.setup({
 
 ---Run fn with a channel whose providers are driven by the test.
 local function with_group(fn)
-  local group = require("buffer-chat.group")
+  local group = require("huddle.group")
   local tmp = vim.fn.tempname()
   local cwd = tmp .. "/project"
   vim.fn.mkdir(cwd, "p")

@@ -1,9 +1,9 @@
-local transport_mod = require("buffer-chat.transport")
-local util = require("buffer-chat.util")
+local transport_mod = require("huddle.transport")
+local util = require("huddle.util")
 
 local M = {}
 
----@class buffer_chat.JsonRpcOpts
+---@class huddle.JsonRpcOpts
 ---@field cmd string[]
 ---@field cwd? string
 ---@field env? table<string, string>
@@ -14,16 +14,16 @@ local M = {}
 ---@field on_stderr? fun(line: string)
 ---@field on_exit? fun(code: integer, signal: integer)
 
----@class buffer_chat.JsonRpcClient
----@field private _transport buffer_chat.Transport
+---@class huddle.JsonRpcClient
+---@field private _transport huddle.Transport
 ---@field private _next_id integer
 ---@field private _pending table<integer, { cb: fun(err?: table, result?: any), timer?: uv.uv_timer_t }>
----@field private _opts buffer_chat.JsonRpcOpts
+---@field private _opts huddle.JsonRpcOpts
 local JsonRpcClient = {}
 JsonRpcClient.__index = JsonRpcClient
 
----@param opts buffer_chat.JsonRpcOpts
----@return buffer_chat.JsonRpcClient
+---@param opts huddle.JsonRpcOpts
+---@return huddle.JsonRpcClient
 function M.new(opts)
   local self = setmetatable({
     _next_id = 0,
@@ -177,7 +177,7 @@ function JsonRpcClient:_handle_server_request(id, method, params)
   if self._opts.on_request then
     self._opts.on_request(method, params, respond)
   else
-    respond(nil, { code = -32601, message = "Method not supported by buffer-chat: " .. tostring(method) })
+    respond(nil, { code = -32601, message = "Method not supported by huddle: " .. tostring(method) })
   end
 end
 

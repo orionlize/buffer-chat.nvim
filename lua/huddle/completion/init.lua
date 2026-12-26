@@ -1,4 +1,4 @@
-local config = require("buffer-chat.config")
+local config = require("huddle.config")
 
 local M = {}
 
@@ -12,14 +12,15 @@ local DEFAULT_IGNORE_DIRS = {
   build = true,
 }
 
----@type table<string, buffer_chat.CompletionEntry[]>
+---@type table<string, huddle.CompletionEntry[]>
 local BUILTIN_COMMANDS = {
   agy = {
-    { name = "model", description = "Switch model (opens BufferChatConfig model list)", scope = "builtin", source = "builtin" },
-    { name = "effort", description = "Switch reasoning effort (opens BufferChatConfig model list)", scope = "builtin", source = "builtin" },
-    { name = "mode", description = "Switch execution mode (opens BufferChatConfig mode list)", scope = "builtin", source = "builtin" },
+    { name = "model", description = "Switch model", scope = "builtin", source = "builtin" },
+    { name = "effort", description = "Switch reasoning effort", scope = "builtin", source = "builtin" },
+    { name = "mode", description = "Switch execution mode", scope = "builtin", source = "builtin" },
     { name = "help", description = "Show available commands and help", scope = "builtin", source = "builtin" },
     { name = "clear", description = "Clear conversation context", scope = "builtin", source = "builtin" },
+    { name = "handoff", description = "Continue in a new chat, with a prompt drafted here", argument_hint = "[provider] goal", scope = "builtin", source = "builtin" },
     { name = "compact", description = "Compact conversation history", scope = "builtin", source = "builtin" },
     { name = "plan", description = "Switch to or create a plan", scope = "builtin", source = "builtin" },
     { name = "usage", description = "Show usage statistics", scope = "builtin", source = "builtin" },
@@ -28,11 +29,12 @@ local BUILTIN_COMMANDS = {
     { name = "agents", description = "List or switch agents", scope = "builtin", source = "builtin" },
   },
   claude = {
-    { name = "model", description = "Switch model (opens BufferChatConfig model list)", scope = "builtin", source = "builtin" },
-    { name = "effort", description = "Switch reasoning effort (opens BufferChatConfig effort list)", scope = "builtin", source = "builtin" },
-    { name = "mode", description = "Switch permission mode (opens BufferChatConfig mode list)", scope = "builtin", source = "builtin" },
+    { name = "model", description = "Switch model", scope = "builtin", source = "builtin" },
+    { name = "effort", description = "Switch reasoning effort", scope = "builtin", source = "builtin" },
+    { name = "mode", description = "Switch permission mode", scope = "builtin", source = "builtin" },
     { name = "help", description = "Show help and available commands", scope = "builtin", source = "builtin" },
     { name = "clear", description = "Clear conversation history", scope = "builtin", source = "builtin" },
+    { name = "handoff", description = "Continue in a new chat, with a prompt drafted here", argument_hint = "[provider] goal", scope = "builtin", source = "builtin" },
     { name = "compact", description = "Compact conversation to save context", scope = "builtin", source = "builtin" },
     { name = "context", description = "Visualize current context usage", scope = "builtin", source = "builtin" },
     { name = "cost", description = "Show total cost and duration", scope = "builtin", source = "builtin" },
@@ -56,11 +58,12 @@ local BUILTIN_COMMANDS = {
     { name = "clear", description = "Archive the messages of this channel and give its agents new sessions", scope = "builtin", source = "builtin" },
   },
   codex = {
-    { name = "model", description = "Switch model (opens BufferChatConfig model list)", scope = "builtin", source = "builtin" },
-    { name = "effort", description = "Switch reasoning effort (opens BufferChatConfig effort list)", scope = "builtin", source = "builtin" },
-    { name = "mode", description = "Switch sandbox/approval mode (opens BufferChatConfig mode list)", scope = "builtin", source = "builtin" },
+    { name = "model", description = "Switch model", scope = "builtin", source = "builtin" },
+    { name = "effort", description = "Switch reasoning effort", scope = "builtin", source = "builtin" },
+    { name = "mode", description = "Switch sandbox/approval mode", scope = "builtin", source = "builtin" },
     { name = "help", description = "Show available commands and help", scope = "builtin", source = "builtin" },
     { name = "clear", description = "Clear conversation context", scope = "builtin", source = "builtin" },
+    { name = "handoff", description = "Continue in a new chat, with a prompt drafted here", argument_hint = "[provider] goal", scope = "builtin", source = "builtin" },
     { name = "compact", description = "Summarize conversation to save context", scope = "builtin", source = "builtin" },
     { name = "diff", description = "Show git diff", scope = "builtin", source = "builtin" },
     { name = "init", description = "Create AGENTS.md file", scope = "builtin", source = "builtin" },
@@ -73,7 +76,7 @@ local BUILTIN_COMMANDS = {
 }
 
 ---@param adapter? string
----@return buffer_chat.CompletionEntry[]
+---@return huddle.CompletionEntry[]
 function M.get_builtin_commands(adapter)
   local list = adapter and BUILTIN_COMMANDS[adapter] or nil
   if not list then
@@ -102,13 +105,13 @@ local function get_kinds()
   }
 end
 
----@class buffer_chat.CompletionTrigger
+---@class huddle.CompletionTrigger
 ---@field kind "command"|"skill"|"file"
 ---@field trigger "/"|"$"|"@"
 ---@field query string
 ---@field start_col0 integer
 
----@class buffer_chat.CompletionEntry
+---@class huddle.CompletionEntry
 ---@field name string
 ---@field display_name? string
 ---@field description? string
@@ -118,16 +121,16 @@ end
 ---@field source? string
 ---@field is_skill? boolean
 
----@class buffer_chat.FileEntry
+---@class huddle.FileEntry
 ---@field path string
 ---@field is_dir boolean
 ---@field open_buf? boolean
 
----@type table<string, { files: buffer_chat.FileEntry[], truncated: boolean, fetched_at_ms: number }>
+---@type table<string, { files: huddle.FileEntry[], truncated: boolean, fetched_at_ms: number }>
 local file_cache = {}
----@type table<string, { entries: buffer_chat.CompletionEntry[], fetched_at_ms: number }>
+---@type table<string, { entries: huddle.CompletionEntry[], fetched_at_ms: number }>
 local local_skill_cache = {}
----@type table<string, { entries: buffer_chat.CompletionEntry[], fetched_at_ms: number }>
+---@type table<string, { entries: huddle.CompletionEntry[], fetched_at_ms: number }>
 local local_cmd_cache = {}
 
 ---@return number
@@ -166,7 +169,7 @@ end
 ---@param line string
 ---@param col0 integer
 ---@param adapter? string
----@return buffer_chat.CompletionTrigger?
+---@return huddle.CompletionTrigger?
 function M.parse_trigger(line, col0, adapter)
   if type(line) ~= "string" or type(col0) ~= "number" or col0 <= 0 then
     return nil
@@ -355,7 +358,7 @@ end
 
 ---@param base_dir string
 ---@param scope string
----@param out buffer_chat.CompletionEntry[]
+---@param out huddle.CompletionEntry[]
 ---@param seen table<string, boolean>
 local function scan_skills_dir(base_dir, scope, out, seen)
   if vim.fn.isdirectory(base_dir) ~= 1 then
@@ -411,7 +414,7 @@ end
 ---@param scope string
 ---@param prefix string
 ---@param use_colon_ns boolean
----@param out buffer_chat.CompletionEntry[]
+---@param out huddle.CompletionEntry[]
 ---@param seen table<string, boolean>
 ---@param depth integer
 local function scan_commands_dir(base_dir, scope, prefix, use_colon_ns, out, seen, depth)
@@ -479,7 +482,7 @@ end
 
 ---@param adapter string
 ---@param cwd string
----@return buffer_chat.CompletionEntry[]
+---@return huddle.CompletionEntry[]
 function M.discover_local_skills(adapter, cwd)
   local norm_cwd = normalize_path(cwd or vim.fn.getcwd())
   local home = vim.env.HOME or ""
@@ -528,7 +531,7 @@ end
 
 ---@param adapter string
 ---@param cwd string
----@return buffer_chat.CompletionEntry[]
+---@return huddle.CompletionEntry[]
 function M.discover_local_commands(adapter, cwd)
   local norm_cwd = normalize_path(cwd or vim.fn.getcwd())
   local home = vim.env.HOME or ""
@@ -580,8 +583,8 @@ function M.invalidate_cache(cwd)
   end
 end
 
----@param session buffer_chat.Session
----@return buffer_chat.CompletionEntry[]
+---@param session huddle.Session
+---@return huddle.CompletionEntry[]
 function M.get_command_entries(session)
   local adapter = session.adapter or session.provider_name
   local out = {}
@@ -651,8 +654,8 @@ function M.get_command_entries(session)
   return out
 end
 
----@param session buffer_chat.Session
----@return buffer_chat.CompletionEntry[]
+---@param session huddle.Session
+---@return huddle.CompletionEntry[]
 function M.get_skill_entries(session)
   local adapter = session.adapter or session.provider_name
   local out = {}
@@ -721,7 +724,7 @@ end
 ---@param cwd string
 ---@param max_files integer
 ---@param include_hidden boolean
----@return buffer_chat.FileEntry[], boolean
+---@return huddle.FileEntry[], boolean
 local function scan_files_lua(cwd, max_files, include_hidden)
   local ignore = ignore_dir_set()
   local out = {}
@@ -773,7 +776,7 @@ end
 ---@param raw_lines string[]
 ---@param max_files integer
 ---@param include_dirs boolean
----@return buffer_chat.FileEntry[], boolean
+---@return huddle.FileEntry[], boolean
 local function parse_file_lines(raw_lines, max_files, include_dirs)
   local out = {}
   local seen_dirs = {}
@@ -829,7 +832,7 @@ local function relative_to(path, cwd)
 end
 
 ---@param cwd string
----@return buffer_chat.FileEntry[]
+---@return huddle.FileEntry[]
 local function open_buffer_entries(cwd)
   local entries = {}
   local seen = {}
@@ -899,7 +902,7 @@ local function build_file_cmd(cwd, query, max_files, include_hidden)
   return nil, false
 end
 
----@param entry buffer_chat.CompletionEntry
+---@param entry huddle.CompletionEntry
 ---@return string?
 local function format_entry_doc(entry)
   local parts = {}
@@ -928,8 +931,8 @@ local function format_entry_doc(entry)
   return table.concat(parts, "\n\n")
 end
 
----@param entries buffer_chat.CompletionEntry[]
----@param trigger buffer_chat.CompletionTrigger
+---@param entries huddle.CompletionEntry[]
+---@param trigger huddle.CompletionTrigger
 ---@param row0 integer
 ---@param col0 integer
 ---@return table[]
@@ -974,9 +977,9 @@ local function build_command_or_skill_items(entries, trigger, row0, col0)
   return items
 end
 
----@param entries buffer_chat.FileEntry[]
+---@param entries huddle.FileEntry[]
 ---@param cwd string
----@param trigger buffer_chat.CompletionTrigger
+---@param trigger huddle.CompletionTrigger
 ---@param row0 integer
 ---@param col0 integer
 ---@return table[]
@@ -1018,8 +1021,8 @@ local function build_file_items(entries, cwd, trigger, row0, col0)
   return items
 end
 
----@param group buffer_chat.Group
----@param trigger buffer_chat.CompletionTrigger
+---@param group huddle.Group
+---@param trigger huddle.CompletionTrigger
 ---@param row0 integer
 ---@param col0 integer
 ---@return table[]
@@ -1055,7 +1058,7 @@ local function build_mention_items(group, trigger, row0, col0)
 end
 
 ---Answers of a channel for the `#r1` that the cursor is in.
----@param group buffer_chat.Group
+---@param group huddle.Group
 ---@param line string
 ---@param row0 integer
 ---@param col0 integer
@@ -1139,7 +1142,7 @@ local function build_add_items(line, row0, col0)
 end
 
 ---Topics to cancel or remove, if the cursor is in the names after `/cancel` or `/remove`.
----@param group buffer_chat.Group
+---@param group huddle.Group
 ---@param line string
 ---@param row0 integer
 ---@param col0 integer
@@ -1196,7 +1199,7 @@ function M.parse_after(line, col0, names)
   if not start or before:sub(start - 1, start - 1):match("[%w._%-@/]") then
     return nil
   end
-  local group = require("buffer-chat.group")
+  local group = require("huddle.group")
   local done, at, current = list:match("^(.-)(@?)([%w._%-#]*)$")
   local parsed = group.parse_after_list(done, names)
   if (done ~= "" and done:sub(-1) ~= ",") or parsed.len ~= #done then
@@ -1217,7 +1220,7 @@ function M.parse_after(line, col0, names)
   }
 end
 
----@param group buffer_chat.Group
+---@param group huddle.Group
 ---@param own? string session that the prompt goes to
 ---@param after { start_col0: integer, name_col0: integer, end_col0: integer, listed: string[], invalid: string[] }
 ---@param line string
@@ -1232,7 +1235,7 @@ local function build_after_items(group, own, after, line, row0, col0, around)
   end
   around = around or { above = {}, below = {} }
   local lines = vim.list_extend(vim.list_extend(vim.list_slice(around.above), { line }), around.below)
-  local masked = require("buffer-chat.group").mask_code(lines)[#around.above + 1]
+  local masked = require("huddle.group").mask_code(lines)[#around.above + 1]
   if masked:sub(after.start_col0 + 1, after.start_col0 + 1) == "`" then
     -- In code, where `after:` has no meaning.
     return {}
@@ -1262,7 +1265,7 @@ local function build_after_items(group, own, after, line, row0, col0, around)
 end
 
 ---The channels for a `/channel name` that the cursor is in.
----@param group buffer_chat.Group
+---@param group huddle.Group
 ---@param line string
 ---@param row0 integer
 ---@param col0 integer
@@ -1274,7 +1277,7 @@ local function build_channel_items(group, line, row0, col0, around)
     return nil
   end
   local items = {}
-  for i, channel in ipairs(require("buffer-chat.view").channels(group.cwd)) do
+  for i, channel in ipairs(require("huddle.view").channels(group.cwd)) do
     items[i] = {
       label = channel.name,
       filterText = line:sub(start, start) == "#" and ("#" .. channel.name) or channel.name,
@@ -1295,7 +1298,7 @@ end
 
 ---@param cwd string
 ---@param query string
----@param cb fun(entries: buffer_chat.FileEntry[], truncated: boolean)
+---@param cb fun(entries: huddle.FileEntry[], truncated: boolean)
 ---@return fun()?
 function M.list_files_async(cwd, query, cb)
   local norm_cwd = normalize_path(cwd or vim.fn.getcwd())
@@ -1367,7 +1370,7 @@ function M.list_files_async(cwd, query, cb)
   end
 end
 
----@param session buffer_chat.Session
+---@param session huddle.Session
 ---@param line string
 ---@param row0 integer
 ---@param col0 integer
@@ -1391,7 +1394,7 @@ function M.get_completions(session, line, row0, col0, callback, around)
     callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = cancel })
     return nil
   end
-  local after = group and M.parse_after(line, col0, require("buffer-chat.group").names_by_length(group:topic_names()))
+  local after = group and M.parse_after(line, col0, require("huddle.group").names_by_length(group:topic_names()))
   if after then
     callback({
       is_incomplete_forward = false,

@@ -1,6 +1,6 @@
 local M = {}
 
----@class buffer_chat.ProviderConfig
+---@class huddle.ProviderConfig
 ---@field adapter? "agy"|"claude"|"codex"
 ---@field cmd? string[]
 ---@field args? string[]
@@ -19,7 +19,7 @@ local M = {}
 ---@field agent? string
 ---@field add_dirs? string[]
 
----@class buffer_chat.KeymapsConfig
+---@class huddle.KeymapsConfig
 ---@field send string|false
 ---@field send_insert string|false
 ---@field focus_prompt string|false
@@ -36,6 +36,7 @@ local M = {}
 ---@field review string|false
 ---@field quote string|false
 ---@field changed_files string|false
+---@field tool_output string|false
 ---@field mention_topic string|false
 ---@field refer_answer string|false
 ---@field next_prompt string|false
@@ -45,7 +46,7 @@ local M = {}
 ---@field next_error string|false
 ---@field prev_error string|false
 
----@class buffer_chat.CompletionConfig
+---@class huddle.CompletionConfig
 ---@field enabled boolean
 ---@field blink boolean
 ---@field max_files integer
@@ -53,10 +54,10 @@ local M = {}
 ---@field include_hidden boolean
 ---@field ignore_dirs string[]
 
----@class buffer_chat.Config
+---@class huddle.Config
 ---@field default_provider string
----@field review_provider string|false provider for :BufferChatReview; false asks each time
----@field providers table<string, buffer_chat.ProviderConfig>
+---@field review_provider string|false provider for the `review` key; false asks each time
+---@field providers table<string, huddle.ProviderConfig>
 ---@field request_timeout_ms integer
 ---@field render_throttle_ms integer
 ---@field max_tool_output_lines integer
@@ -69,10 +70,10 @@ local M = {}
 ---@field winbar boolean
 ---@field avatars table<string, string> icon in titles: `user`, a provider or adapter name, or `agent` for all others
 ---@field log_file? string
----@field completion buffer_chat.CompletionConfig
----@field keymaps buffer_chat.KeymapsConfig
+---@field completion huddle.CompletionConfig
+---@field keymaps huddle.KeymapsConfig
 
----@type buffer_chat.Config
+---@type huddle.Config
 M.defaults = {
   default_provider = "agy",
   review_provider = "claude",
@@ -130,6 +131,7 @@ M.defaults = {
     review = "<localleader>v",
     quote = "<localleader>q",
     changed_files = "<localleader>f",
+    tool_output = "<localleader>o",
     edit_message = "<localleader>e",
     recall = "<localleader>u",
     mention_topic = "@",
@@ -143,18 +145,18 @@ M.defaults = {
   },
 }
 
----@type buffer_chat.Config
+---@type huddle.Config
 M.options = vim.deepcopy(M.defaults)
 
 ---@param opts? table
----@return buffer_chat.Config
+---@return huddle.Config
 function M.setup(opts)
   M.options = vim.tbl_deep_extend("force", vim.deepcopy(M.defaults), opts or {})
   return M.options
 end
 
 ---@param name? string
----@return string, buffer_chat.ProviderConfig?
+---@return string, huddle.ProviderConfig?
 function M.get_provider(name)
   local provider_name = name
   if not provider_name or provider_name == "" then

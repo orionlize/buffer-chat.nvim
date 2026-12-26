@@ -1,26 +1,14 @@
 local M = {}
 
-local BIN = "claude"
-local DEFAULT_AUTH_HINT = "run `claude` to sign in, or set `ANTHROPIC_API_KEY`."
+local BIN = "codex"
+local DEFAULT_AUTH_HINT = "run `codex login`, or set `CODEX_API_KEY` / `OPENAI_API_KEY`."
 
 ---@param name string
 ---@param cfg table
 ---@param helpers table
----@return buffer_chat.ResolvedProvider?, string?
+---@return huddle.ResolvedProvider?, string?
 function M.resolve(name, cfg, helpers)
-  local base_cmd = {
-    BIN,
-    "-p",
-    "--input-format",
-    "stream-json",
-    "--output-format",
-    "stream-json",
-    "--verbose",
-    "--include-partial-messages",
-    "--replay-user-messages",
-    "--permission-prompt-tool",
-    "stdio",
-  }
+  local base_cmd = { BIN, "app-server", "--stdio" }
   local cmd, err = helpers.resolve_cli_cmd(base_cmd, cfg)
   if not cmd then
     return nil, string.format("provider '%s': %s", name, err)
@@ -28,7 +16,7 @@ function M.resolve(name, cfg, helpers)
 
   return {
     name = name,
-    adapter = "claude",
+    adapter = "codex",
     cmd = cmd,
     env = helpers.merge_env(nil, cfg.env),
     cwd = cfg.cwd,

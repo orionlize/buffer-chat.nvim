@@ -1,5 +1,5 @@
 local t = require("helpers")
-local bc = require("buffer-chat")
+local bc = require("huddle")
 
 local assert_true = t.assert_true
 local wait_for = t.wait_for
@@ -135,7 +135,7 @@ end)
 
 run_test("channel: channels are separate chats of one directory", function()
   with_group(function(h)
-    local view_mod, group = require("buffer-chat.view"), h.group
+    local view_mod, group = require("huddle.view"), h.group
     local function names()
       return vim.tbl_map(function(c) return c.name end, view_mod.channels(h.cwd))
     end
@@ -199,7 +199,7 @@ run_test("channel: channels are separate chats of one directory", function()
     h.has("## mock_claude#01 · #r1")
 
     local items
-    require("buffer-chat.completion").get_completions(h.g, "/channel m", 0, 10, function(res) items = res.items end)
+    require("huddle.completion").get_completions(h.g, "/channel m", 0, 10, function(res) items = res.items end)
     assert_true(items and #items == 2 and items[1].label == "main" and items[2].labelDetails.description == "this channel", vim.inspect(items))
     assert_true(items[1].textEdit.range.start.character == 9, vim.inspect(items[1].textEdit))
 
@@ -238,7 +238,7 @@ end)
 
 run_test("channel: /handoff has an agent draft the first message of a new channel", function()
   with_group(function(h)
-    local view_mod = require("buffer-chat.view")
+    local view_mod = require("huddle.view")
     local main = h.v
     local function refused(text, why)
       h.notes = {}
@@ -311,7 +311,7 @@ end)
 
 run_test("channel: handoff from a title, a log, the keymap, and into an edited message", function()
   with_group(function(h)
-    local view_mod, relay = require("buffer-chat.view"), require("buffer-chat.relay")
+    local view_mod, relay = require("huddle.view"), require("huddle.relay")
     local main = h.v
     h.say("/add mock_claude one")
     h.wait_prompt("mock_claude#01", 1)
@@ -350,7 +350,8 @@ run_test("channel: handoff from a title, a log, the keymap, and into an edited m
     h.done("mock_codex#01", "THREE")
     local log = main._logs[main.session.members["mock_claude#01"]]
     vim.api.nvim_set_current_buf(log.buf)
-    vim.cmd("BufferChatHandoff more go on")
+    log:append_prompt_text("/handoff more go on")
+    log:submit()
     h.wait_prompt("mock_claude#01", 3)
     wait_for(function() return vim.api.nvim_get_current_buf() ~= log.buf end, 1000, "opened from the log")
     table.insert(h.views, view_mod.get(vim.api.nvim_get_current_buf()))
@@ -378,7 +379,7 @@ run_test("channel: multiple directories are completely isolated", function()
     assert_true(v_b ~= h.v and g_b ~= h.g, "different directories must have separate groups")
     assert_true(h.group.log_path(h.cwd) ~= h.group.log_path(cwd_b), "log paths must differ")
 
-    local config = require("buffer-chat.config")
+    local config = require("huddle.config")
     local orig_auto = config.options.auto_prompt_permissions
     config.options.auto_prompt_permissions = false
     local ok, err = pcall(function()
@@ -568,22 +569,22 @@ end)
 run_test("commands: open, complete and select channels in the current directory", function()
   with_group(function(h)
     with_stubs(vim.fn, { getcwd = function() return h.cwd end }, function()
-      vim.cmd("BufferChatChannel Review")
-      local review = require("buffer-chat.view").get(vim.api.nvim_get_current_buf())
+      vim.cmd("Huddle Review")
+      local review = require("huddle.view").get(vim.api.nvim_get_current_buf())
       table.insert(h.views, review)
       assert_true(review.session.channel == "review" and review.session.cwd == h.cwd, "named channel")
-      local names = vim.fn.getcompletion("BufferChatChannel re", "cmdline")
-      assert_true(vim.deep_equal(names, { "review" }), vim.inspect(names))
+      local names = vim.fn.getcompletion("Huddle re", "cmdline")
+      assert_true(vim.deep_equal(names, { "ref", "resume", "review" }), vim.inspect(names))
       with_stubs(vim.ui, { select = function(items, _, cb)
         assert_true(vim.api.nvim_get_current_buf() == review.buf, "nothing opens before the choice")
         assert_true(items[1].name == "main" and items[2].name == "review" and not items[3].name, vim.inspect(items))
         cb(items[1])
-      end }, function() vim.cmd("BufferChatChannel") end)
+      end }, function() vim.cmd("Huddle") end)
       assert_true(vim.api.nvim_get_current_buf() == h.v.buf, "reuses main")
       with_stubs(vim.ui, { select = function(items, _, cb)
         assert_true(items[2].name == "review", vim.inspect(items))
         cb(items[2])
-      end }, function() vim.cmd("BufferChatChannels") end)
+      end }, function() vim.cmd("Huddle") end)
       assert_true(vim.api.nvim_get_current_buf() == review.buf, "picker reused the named channel")
     end)
   end)

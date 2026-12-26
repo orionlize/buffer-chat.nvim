@@ -1,10 +1,10 @@
-local completion = require("buffer-chat.completion")
-local config = require("buffer-chat.config")
+local completion = require("huddle.completion")
+local config = require("huddle.config")
 
 local Source = {}
 Source.__index = Source
 
-local SOURCE_ID = "buffer_chat"
+local SOURCE_ID = "huddle"
 
 ---@param opts? table
 ---@return table
@@ -21,7 +21,7 @@ function Source:enabled()
     return false
   end
   local buf = vim.api.nvim_get_current_buf()
-  local v = require("buffer-chat.view").get(buf)
+  local v = require("huddle.view").get(buf)
   if not v then
     return false
   end
@@ -31,7 +31,7 @@ end
 ---@return string[]
 function Source:get_trigger_characters()
   local chars = { "/", "@", "$" }
-  local v = require("buffer-chat.view").get(vim.api.nvim_get_current_buf())
+  local v = require("huddle.view").get(vim.api.nvim_get_current_buf())
   if v and (v.session.is_group or v.session.group) then
     -- For `after:a,b` and `#r1`.
     vim.list_extend(chars, { ":", ",", "#" })
@@ -49,7 +49,7 @@ function Source:get_completions(ctx, callback)
     return nil
   end
   local buf = (ctx and ctx.bufnr) or vim.api.nvim_get_current_buf()
-  local v = require("buffer-chat.view").get(buf)
+  local v = require("huddle.view").get(buf)
   if not v then
     callback({ is_incomplete_forward = false, is_incomplete_backward = false, items = {} })
     return nil
@@ -65,7 +65,7 @@ function Source:get_completions(ctx, callback)
   return completion.get_completions(v.session, line, row0, col0, callback, v:get_prompt_lines(row0))
 end
 
----Register buffer-chat as a blink.cmp source for markdown chat buffers when blink.cmp is loaded.
+---Register huddle as a blink.cmp source for markdown chat buffers when blink.cmp is loaded.
 ---@return boolean
 function Source.register()
   local ccfg = config.options.completion
@@ -77,8 +77,8 @@ function Source.register()
     return false
   end
   local ok = pcall(blink.add_source_provider, SOURCE_ID, {
-    name = "BufferChat",
-    module = "buffer-chat.completion.blink",
+    name = "Huddle",
+    module = "huddle.completion.blink",
     min_keyword_length = 0,
     score_offset = 100,
   })

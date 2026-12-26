@@ -1,7 +1,7 @@
 local t = require("helpers")
-local bc = require("buffer-chat")
-local permission = require("buffer-chat.permission")
-local render = require("buffer-chat.render")
+local bc = require("huddle")
+local permission = require("huddle.permission")
+local render = require("huddle.render")
 
 local assert_true = t.assert_true
 local wait_for = t.wait_for
@@ -22,7 +22,7 @@ run_test("channel: notes, mentions, shared history, queueing, restore, and clear
     h.say("/add mock_claude pick a name")
     local p = h.wait_prompt("mock_claude#01", 1)
     assert_true(p:find("note: use tabs", 1, true) and p:find('needs_reply="true">\n/add mock_claude pick', 1, true), p)
-    h.has("## You\n/add mock_claude pick a name\n\n## mock_claude#01 · [log](buffer-chat://mock_claude-01/")
+    h.has("## You\n/add mock_claude pick a name\n\n## mock_claude#01 · [log](huddle://mock_claude-01/")
     h.has(")\nThinking...\n")
 
     -- A second provider works at the same time; more work for a busy one is a separate task.
@@ -76,7 +76,7 @@ run_test("channel: notes, mentions, shared history, queueing, restore, and clear
     assert_true(h.text():find("## mock_claude#01 · #r2\ncall it Foo", 1, true) ~= nil, h.text())
 
     local items
-    require("buffer-chat.completion").get_completions(h.g, "@mock_c", 0, 7, function(res) items = res.items end)
+    require("huddle.completion").get_completions(h.g, "@mock_c", 0, 7, function(res) items = res.items end)
     wait_for(function() return items end, 5000, "completion")
     assert_true(vim.iter(items):any(function(i) return i.label == "@mock_claude#01" end), "topics should be completed")
 
@@ -147,7 +147,7 @@ run_test("channel: agents show one status line, then their output; the rest is i
     end
 
     -- A log follows its session, and what is typed there goes through the group.
-    local log = require("buffer-chat.view").get(vim.api.nvim_get_current_buf())
+    local log = require("huddle.view").get(vim.api.nvim_get_current_buf())
     log:append_prompt_text("and now the tests")
     log:submit()
     h.wait_prompt("mock_claude#01", 2)
@@ -186,7 +186,7 @@ run_test("channel: logs of finished tasks open after a restart", function()
     vim.fn.writefile({ vim.json.encode({ from = "mock_codex", text = "Old answer." }) }, h.group.log_path(h.cwd), "a")
     h.open()
 
-    local session_mod = require("buffer-chat.session")
+    local session_mod = require("huddle.session")
     local orig_new, loaded = session_mod.new, {}
     session_mod.new = function(...)
       local s = orig_new(...)
@@ -213,7 +213,7 @@ run_test("channel: logs of finished tasks open after a restart", function()
         vim.fn.search("^## mock_claude#01", "b")
         vim.api.nvim_feedkeys(vim.keycode(i == 1 and "<CR>" or "gf"), "x", false)
         assert_true(vim.api.nvim_buf_get_name(0) == url, vim.api.nvim_buf_get_name(0))
-        local view = require("buffer-chat.view").get(vim.api.nvim_get_current_buf())
+        local view = require("huddle.view").get(vim.api.nvim_get_current_buf())
         if i == 1 then table.insert(h.views, view) end
         wait_for(function() return view.session:is_started() end, 1000, "resumed")
         assert_true(not view:is_cursor_in_prompt(), "should show the task")
@@ -248,7 +248,7 @@ end)
 
 run_test("channel: a channel and a log closed with :bdelete open again", function()
   with_group(function(h)
-    local view_mod = require("buffer-chat.view")
+    local view_mod = require("huddle.view")
     h.say("/add mock_claude one")
     h.wait_prompt("mock_claude#01", 1)
     local member = h.g.members["mock_claude#01"]
@@ -277,7 +277,7 @@ run_test("channel: a channel and a log closed with :bdelete open again", functio
     assert_true(bc.open_channel({ cwd = h.cwd }) == h.v and vim.api.nvim_get_current_buf() == h.v.buf, "same channel")
     h.has("and done")
     assert_true(h.v:get_prompt_text() == "draft\nof two lines", h.v:get_prompt_text())
-    assert_true(vim.bo.buftype == "nofile" and vim.bo.buflisted and vim.fn.exists(":BufferChatFiles") == 2, "channel is set up")
+    assert_true(vim.bo.buftype == "nofile" and vim.bo.buflisted and vim.fn.exists(":Huddle") == 2, "channel is set up")
     -- The text above the prompt is guarded again.
     vim.bo.modifiable = true
     vim.api.nvim_buf_set_lines(0, 0, 1, false, { "broken" })
@@ -424,7 +424,7 @@ run_test("channel: #r1 refers to one answer", function()
 
     local function complete(line)
       local items
-      require("buffer-chat.completion").get_completions(g, line, 0, #line, function(res) items = res.items end)
+      require("huddle.completion").get_completions(g, line, 0, #line, function(res) items = res.items end)
       wait_for(function() return items end, 5000, "completion")
       return items
     end
@@ -676,7 +676,7 @@ run_test("channel: mentions around code still count", function()
     -- No agents are offered for an `after:` in code.
     local function offered(line, above)
       local res
-      require("buffer-chat.completion").get_completions(h.g, line, 0, #line, function(r) res = r end, { above = above, below = { "```" } })
+      require("huddle.completion").get_completions(h.g, line, 0, #line, function(r) res = r end, { above = above, below = { "```" } })
       return #res.items
     end
     assert_true(offered("/add mock_codex after:", {}) > 0, "outside code")
@@ -687,9 +687,9 @@ run_test("channel: mentions around code still count", function()
   end)
 end)
 
-run_test("channel: hidden group notifications and BufferChatNext priority", function()
+run_test("channel: hidden group notifications and Huddle next priority", function()
   with_group(function(h)
-    local config = require("buffer-chat.config")
+    local config = require("huddle.config")
     local orig_auto = config.options.auto_prompt_permissions
     config.options.auto_prompt_permissions = false
     local other
@@ -703,9 +703,9 @@ run_test("channel: hidden group notifications and BufferChatNext priority", func
       h.notes = {}
       h.done("mock_claude#01", "ALL_DONE")
       wait_for(function() return h.v._unseen and #h.notes > 0 end, 1000, "finish notification")
-      assert_true(h.notes[1]:find("mock_claude", 1, true) and h.notes[1]:find("finished", 1, true) and h.notes[1]:find(":BufferChatNext", 1, true), vim.inspect(h.notes))
-      vim.cmd("BufferChatNext")
-      assert_true(vim.api.nvim_get_current_buf() == h.v.buf and not h.v._unseen, "BufferChatNext should open group and clear unseen")
+      assert_true(h.notes[1]:find("mock_claude", 1, true) and h.notes[1]:find("finished", 1, true) and h.notes[1]:find(":Huddle next", 1, true), vim.inspect(h.notes))
+      vim.cmd("Huddle next")
+      assert_true(vim.api.nvim_get_current_buf() == h.v.buf and not h.v._unseen, "Huddle next should open group and clear unseen")
 
       -- Failed task and permission request while hidden.
       h.say("@mock_claude#01 fail_task")
@@ -715,8 +715,8 @@ run_test("channel: hidden group notifications and BufferChatNext priority", func
       h.finish["mock_claude#01"]({ message = "nope" }, nil)
       wait_for(function() return #h.notes > 0 end, 1000, "failure notification")
       assert_true(h.notes[1]:find("failed", 1, true) ~= nil, vim.inspect(h.notes))
-      vim.cmd("BufferChatNext")
-      assert_true(vim.api.nvim_get_current_buf() == h.v.buf, "BufferChatNext should jump on failure")
+      vim.cmd("Huddle next")
+      assert_true(vim.api.nvim_get_current_buf() == h.v.buf, "Huddle next should jump on failure")
 
       h.say("@mock_claude#01 ask_task")
       h.wait_prompt("mock_claude#01", 3)
@@ -730,8 +730,8 @@ run_test("channel: hidden group notifications and BufferChatNext priority", func
       })
       wait_for(function() return #h.notes > 0 end, 1000, "permission notification")
       assert_true(h.notes[1]:find("permission requested", 1, true) and h.notes[1]:find("Run secret", 1, true), vim.inspect(h.notes))
-      vim.cmd("BufferChatNext")
-      assert_true(vim.api.nvim_get_current_buf() == h.v.buf, "BufferChatNext should jump to pending permission")
+      vim.cmd("Huddle next")
+      assert_true(vim.api.nvim_get_current_buf() == h.v.buf, "Huddle next should jump to pending permission")
       permission.respond(g, "allow_once")
       h.done("mock_claude#01", "OK")
     end)
@@ -823,7 +823,7 @@ run_test("titles: the user and each agent have their own color above Markdown hi
     local function marks(row)
       local out = { text = {}, line = nil, icon = nil }
       for name, id in pairs(ns) do
-        if name:find("buffer", 1, true) then
+        if name:find("huddle", 1, true) then
           for _, m in ipairs(vim.api.nvim_buf_get_extmarks(h.v.buf, id, { row, 0 }, { row, -1 }, { details = true })) do
             local d = m[4]
             if d.hl_eol then out.line = d.hl_group end
@@ -844,15 +844,15 @@ run_test("titles: the user and each agent have their own color above Markdown hi
       if who then
         table.insert(seen[who], marks(i - 1))
       elseif line == "second line" then
-        assert_true(marks(i - 1).line == "BufferChatUserLine", "the whole user message has a background")
+        assert_true(marks(i - 1).line == "HuddleUserLine", "the whole user message has a background")
       elseif line == "Answer A" then
         assert_true(marks(i - 1).line == nil, "answers have no background")
       end
     end
     assert_true(#seen.user == 3 and #seen.claude == 2 and #seen.codex == 1, vim.inspect(seen))
-    assert_true(seen.user[1].text == "BufferChatUser" and seen.claude[1].text == "BufferChatAgent1", vim.inspect(seen))
-    assert_true(seen.codex[1].text == "BufferChatAgent2" and seen.claude[2].text == "BufferChatAgent1", vim.inspect(seen))
-    local avatars = require("buffer-chat.config").options.avatars
+    assert_true(seen.user[1].text == "HuddleUser" and seen.claude[1].text == "HuddleAgent1", vim.inspect(seen))
+    assert_true(seen.codex[1].text == "HuddleAgent2" and seen.claude[2].text == "HuddleAgent1", vim.inspect(seen))
+    local avatars = require("huddle.config").options.avatars
     assert_true(seen.user[1].icon == " " .. avatars.user .. " ", "avatar of the user")
     assert_true(seen.claude[1].icon == " " .. avatars.claude .. " " and seen.codex[1].icon == " " .. avatars.codex .. " ", vim.inspect(seen))
 
@@ -931,7 +931,7 @@ run_test("channel: mentions and the like are highlighted, also in the prompt", f
     local lines = vim.split(text, "\n")
     return vim.tbl_map(function(t)
       return t.kind .. " " .. lines[t.line]:sub(t.col_start + 1, t.col_end) .. (t.name and (" " .. t.name) or "")
-    end, require("buffer-chat.group").tokens(lines, { "mock_claude#01", "dev" }))
+    end, require("huddle.group").tokens(lines, { "mock_claude#01", "dev" }))
   end
   local function check(text, want)
     assert_true(vim.deep_equal(tokens(text), want), text .. ": " .. vim.inspect(tokens(text)))
@@ -947,11 +947,11 @@ run_test("channel: mentions and the like are highlighted, also in the prompt", f
     h.done("mock_claude#01", "A")
     h.v:_set_prompt("@mock_claude#01 see #r1")
     vim.api.nvim_exec_autocmds("TextChanged", { buffer = h.v.buf })
-    local ns, row, found = vim.api.nvim_get_namespaces()["buffer_chat_prompt"], h.v:_get_sep_row() + 2, {}
+    local ns, row, found = vim.api.nvim_get_namespaces()["huddle_prompt"], h.v:_get_sep_row() + 2, {}
     for _, m in ipairs(vim.api.nvim_buf_get_extmarks(h.v.buf, ns, { row, 0 }, { row, -1 }, { details = true })) do
       if m[4].hl_group then found[m[4].hl_group] = m[3] end
     end
-    assert_true(vim.deep_equal(found, { BufferChatAgent1Mention = 0, BufferChatRef = 20 }), vim.inspect(found))
+    assert_true(vim.deep_equal(found, { HuddleAgent1Mention = 0, HuddleRef = 20 }), vim.inspect(found))
   end)
 end)
 

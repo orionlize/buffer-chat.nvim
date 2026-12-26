@@ -1,5 +1,5 @@
 local t = require("helpers")
-local bc = require("buffer-chat")
+local bc = require("huddle")
 
 local assert_true = t.assert_true
 local wait_for = t.wait_for
@@ -380,7 +380,7 @@ do
   end
   -- Only the mocks, so that `@all` does not start the real CLIs.
   local function with_mocks(fn)
-    local options = require("buffer-chat.config").options
+    local options = require("huddle.config").options
     local all_providers = options.providers
     options.providers = {}
     for _, name in ipairs({ "mock_agy", "mock_claude", "mock_codex" }) do

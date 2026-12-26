@@ -1,9 +1,9 @@
 local t = require("helpers")
-local bc = require("buffer-chat")
-local drivers = require("buffer-chat.drivers")
-local permission = require("buffer-chat.permission")
-local providers = require("buffer-chat.providers")
-local render = require("buffer-chat.render")
+local bc = require("huddle")
+local drivers = require("huddle.drivers")
+local permission = require("huddle.permission")
+local providers = require("huddle.providers")
+local render = require("huddle.render")
 
 local root = t.root
 local mock_cli = t.mock_cli
@@ -140,7 +140,7 @@ run_test("codex app-server lifecycle: stream, tool output delta, diff, plan, app
   assert_true(v.session:mode_label() == "read-only", "codex mode should update to read-only")
 
   -- Permission request flow (manual response with auto_prompt_permissions disabled)
-  local cfg_mod = require("buffer-chat.config")
+  local cfg_mod = require("huddle.config")
   local orig_auto_perm = cfg_mod.options.auto_prompt_permissions
   cfg_mod.options.auto_prompt_permissions = false
   v:clear_prompt()
@@ -237,7 +237,7 @@ run_test("claude stream-json lifecycle: partial deltas, dedup, TodoWrite, permis
   end, 3000, "claude mode and model switched")
 
   -- Permission request (manual allow_always with auto_prompt_permissions disabled)
-  local cfg_mod = require("buffer-chat.config")
+  local cfg_mod = require("huddle.config")
   local orig_auto_perm = cfg_mod.options.auto_prompt_permissions
   cfg_mod.options.auto_prompt_permissions = false
   v:clear_prompt()
@@ -515,7 +515,7 @@ run_test("agy list_models parses TSV and space-separated models and preserves li
 end)
 
 run_test("session startup error cleans up subprocess without duplicate notices", function()
-  local session_mod = require("buffer-chat.session")
+  local session_mod = require("huddle.session")
 
   local s_err = session_mod.new("init_err", {
     name = "init_err",
@@ -911,7 +911,7 @@ end)
 
 run_test("agy and codex reuse live driver for list_sessions without spawning a new process", function()
   local spawn_log = vim.fn.tempname()
-  local cfg_mod = require("buffer-chat.config")
+  local cfg_mod = require("huddle.config")
   local orig_providers = vim.deepcopy(cfg_mod.options.providers)
   local orig_select = vim.ui.select
   cfg_mod.options.providers.mock_agy_counted = {
@@ -933,7 +933,7 @@ run_test("agy and codex reuse live driver for list_sessions without spawning a n
       picked_items = items
       on_choice(nil)
     end
-    vim.cmd("BufferChatResume")
+    vim.cmd("Huddle resume")
     wait_for(function()
       return picked_items ~= nil
     end, 5000, "live agy resume list")
@@ -970,9 +970,9 @@ run_test("agy and codex reuse live driver for list_sessions without spawning a n
   end
 end)
 
-run_test("cold agy BufferChatResume reuses warm ACP client for session/load, discards on cancel, and deduplicates concurrent calls", function()
+run_test("cold agy Huddle resume reuses warm ACP client for session/load, discards on cancel, and deduplicates concurrent calls", function()
   local spawn_log = vim.fn.tempname()
-  local cfg_mod = require("buffer-chat.config")
+  local cfg_mod = require("huddle.config")
   local orig_providers = vim.deepcopy(cfg_mod.options.providers)
   local orig_select = vim.ui.select
   local orig_input = vim.ui.input
@@ -994,10 +994,10 @@ run_test("cold agy BufferChatResume reuses warm ACP client for session/load, dis
       on_choice(items[1])
     end
 
-    vim.cmd("BufferChatResume mock_agy_warm")
-    vim.cmd("BufferChatResume mock_agy_warm")
+    vim.cmd("Huddle resume mock_agy_warm")
+    vim.cmd("Huddle resume mock_agy_warm")
 
-    local view_mod = require("buffer-chat.view")
+    local view_mod = require("huddle.view")
     wait_for(function()
       local v = view_mod.get(target_buf)
       return v ~= nil
@@ -1006,7 +1006,7 @@ run_test("cold agy BufferChatResume reuses warm ACP client for session/load, dis
         and buf_text(target_buf):find("Old agy answer", 1, true) ~= nil
     end, 5000, "cold agy resume with warm client reuse")
 
-    assert_true(select_calls == 1, "concurrent BufferChatResume should only open 1 picker, got " .. tostring(select_calls))
+    assert_true(select_calls == 1, "concurrent Huddle resume should only open 1 picker, got " .. tostring(select_calls))
     local spawns = vim.fn.readfile(spawn_log)
     assert_true(#spawns == 1, "expected 1 total agy spawn across list_sessions + session/load, got " .. tostring(#spawns))
 
@@ -1070,7 +1070,7 @@ run_test("cold agy BufferChatResume reuses warm ACP client for session/load, dis
 end)
 
 run_test("claude resume shows CLI tags as readable text", function()
-  local claude = require("buffer-chat.drivers.claude")
+  local claude = require("huddle.drivers.claude")
   local old_home = vim.env.HOME
   local home = vim.fn.tempname()
   local dir = home .. "/.claude/projects/-tmp-tagged"

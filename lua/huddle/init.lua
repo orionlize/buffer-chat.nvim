@@ -1,18 +1,18 @@
-local commands = require("buffer-chat.commands")
-local completion_blink = require("buffer-chat.completion.blink")
-local config = require("buffer-chat.config")
-local permission = require("buffer-chat.permission")
-local view = require("buffer-chat.view")
+local commands = require("huddle.commands")
+local completion_blink = require("huddle.completion.blink")
+local config = require("huddle.config")
+local permission = require("huddle.permission")
+local view = require("huddle.view")
 
 local M = {}
 
 ---@param opts? table
----@return buffer_chat.Config
+---@return huddle.Config
 function M.setup(opts)
   local cfg = config.setup(opts)
   commands.register()
   completion_blink.register()
-  local group = vim.api.nvim_create_augroup("BufferChatCompletion", { clear = true })
+  local group = vim.api.nvim_create_augroup("HuddleCompletion", { clear = true })
   vim.api.nvim_create_autocmd("User", {
     group = group,
     pattern = "LazyLoad",
@@ -26,13 +26,13 @@ function M.setup(opts)
 end
 
 ---@param opts? { provider?: string, cwd?: string, load_session_id?: string, buf?: integer }
----@return buffer_chat.View?
+---@return huddle.View?
 function M.open(opts)
   return view.open(opts)
 end
 
 ---@param opts? { cwd?: string, channel?: string }
----@return buffer_chat.View?
+---@return huddle.View?
 function M.open_channel(opts)
   return view.open_channel(opts)
 end

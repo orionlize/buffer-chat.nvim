@@ -1,14 +1,13 @@
+local util = require("huddle.util")
+
 local M = {}
 
 local cache = nil
 
 ---@return string?
 local function state_path()
-  local ok, dir = pcall(vim.fn.stdpath, "state")
-  if not ok or type(dir) ~= "string" or dir == "" then
-    return nil
-  end
-  return dir .. "/buffer-chat/state.json"
+  local ok, dir = pcall(util.state_dir)
+  return ok and dir .. "/state.json" or nil
 end
 
 ---@return table

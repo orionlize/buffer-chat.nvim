@@ -1,5 +1,5 @@
-local config = require("buffer-chat.config")
-local util = require("buffer-chat.util")
+local config = require("huddle.config")
+local util = require("huddle.util")
 
 local M = {}
 
@@ -12,7 +12,7 @@ local SHIMMER_STOPS = 5
 local AGENT_COLORS = 6
 local hl_autocmd_registered = false
 
----@class buffer_chat.Highlight
+---@class huddle.Highlight
 ---@field row integer
 ---@field col_start integer
 ---@field col_end integer
@@ -20,7 +20,7 @@ local hl_autocmd_registered = false
 ---@field priority? integer
 ---@field behind? boolean for a whole line: other highlights in it can have their own background
 
----@class buffer_chat.BlockRange
+---@class huddle.BlockRange
 ---@field start_row integer
 ---@field end_row integer
 ---@field block_id string
@@ -28,7 +28,7 @@ local hl_autocmd_registered = false
 ---@field anchor_row integer row to jump to
 ---@field title_row? integer row of the title, if the block starts a message
 
----@class buffer_chat.AnimTarget
+---@class huddle.AnimTarget
 ---@field row integer
 ---@field kind "thinking"|"thought"|"tool"
 ---@field col_start integer
@@ -36,7 +36,7 @@ local hl_autocmd_registered = false
 ---@field spinner_col? integer
 ---@field started_ns? integer
 
----@class buffer_chat.Decoration
+---@class huddle.Decoration
 ---@field row integer
 ---@field col integer
 ---@field virt_text? table[]
@@ -49,19 +49,19 @@ local hl_autocmd_registered = false
 ---@field priority? integer
 
 ---The title of a message. What is right-aligned in it depends on the cursor, so the view draws it.
----@class buffer_chat.Title
+---@class huddle.Title
 ---@field row integer
 ---@field last_row integer the hints are shown while the cursor is on `row` to `last_row`
 ---@field block_id string
 ---@field meta table[] virtual text
 ---@field room integer cells to the right of the name
 
----@class buffer_chat.TranscriptOpts
+---@class huddle.TranscriptOpts
 ---@field width? integer width of the text in the window
----@field channel? buffer_chat.Group the channel that a log belongs to
+---@field channel? huddle.Group the channel that a log belongs to
 
----@class buffer_chat.TranscriptExtra
----@field titles buffer_chat.Title[]
+---@class huddle.TranscriptExtra
+---@field titles huddle.Title[]
 ---@field rails table<integer, string> highlight group of the bar at the left, by row
 ---@field agent_groups table<string, string> highlight group of each agent
 
@@ -249,7 +249,7 @@ local function format_tool_content(items, max_lines, max_chars)
   return out
 end
 
----@param blk buffer_chat.Block
+---@param blk huddle.Block
 ---@return integer
 local function tool_output_line_count(blk)
   local count = 0
@@ -280,7 +280,7 @@ local function tool_output_line_count(blk)
   return count
 end
 
----@param blk buffer_chat.Block
+---@param blk huddle.Block
 ---@return string[]
 function M.build_tool_full_output(blk)
   local out = {}
@@ -348,7 +348,7 @@ local function looks_like_path(s)
     or s:match("%.[%w_]+$") ~= nil
 end
 
----@param hls buffer_chat.Highlight[]
+---@param hls huddle.Highlight[]
 ---@param row integer
 ---@param line string
 ---@param prefix_len integer
@@ -370,7 +370,7 @@ local function add_tool_title_hl(hls, row, line, prefix_len, title, tool_kind, l
         row = row,
         col_start = col_start,
         col_end = col_start + #cmd,
-        hl_group = "BufferChatShell",
+        hl_group = "HuddleShell",
         priority = 210,
       }
     else
@@ -378,7 +378,7 @@ local function add_tool_title_hl(hls, row, line, prefix_len, title, tool_kind, l
         row = row,
         col_start = prefix_len,
         col_end = prefix_len + #shown,
-        hl_group = "BufferChatShell",
+        hl_group = "HuddleShell",
         priority = 210,
       }
     end
@@ -395,14 +395,14 @@ local function add_tool_title_hl(hls, row, line, prefix_len, title, tool_kind, l
         row = row,
         col_start = col_start,
         col_end = col_start + #arg,
-        hl_group = "BufferChatPath",
+        hl_group = "HuddlePath",
         priority = 210,
       }
     end
   end
 end
 
----@param hls buffer_chat.Highlight[]
+---@param hls huddle.Highlight[]
 ---@param row integer
 ---@param line string
 local function add_files_line_hl(hls, row, line)
@@ -419,7 +419,7 @@ local function add_files_line_hl(hls, row, line)
         row = row,
         col_start = pos - 1,
         col_end = end_pos,
-        hl_group = "BufferChatPath",
+        hl_group = "HuddlePath",
       }
     end
     if not comma then
@@ -429,7 +429,7 @@ local function add_files_line_hl(hls, row, line)
   end
 end
 
----@param hls buffer_chat.Highlight[]
+---@param hls huddle.Highlight[]
 ---@param row integer
 ---@param line string
 local function add_permission_title_hl(hls, row, line)
@@ -442,7 +442,7 @@ local function add_permission_title_hl(hls, row, line)
         row = row,
         col_start = col_start,
         col_end = col_start + #rest,
-        hl_group = "BufferChatShell",
+        hl_group = "HuddleShell",
       }
       return
     end
@@ -456,7 +456,7 @@ local function add_permission_title_hl(hls, row, line)
         row = row,
         col_start = col_start,
         col_end = col_start + #arg,
-        hl_group = "BufferChatPath",
+        hl_group = "HuddlePath",
       }
     end
   end
@@ -466,13 +466,13 @@ end
 ---@return string
 local function status_hl(status)
   if status == "completed" then
-    return "BufferChatToolOk"
+    return "HuddleToolOk"
   elseif status == "failed" then
-    return "BufferChatError"
+    return "HuddleError"
   elseif status == "in_progress" or status == "running" then
-    return "BufferChatToolRunning"
+    return "HuddleToolRunning"
   end
-  return "BufferChatMuted"
+  return "HuddleMuted"
 end
 
 ---The avatar of a speaker, three cells wide like the "## " below it.
@@ -527,9 +527,9 @@ local function join_meta(parts, room)
     local chunks, worst = {}, nil
     for i, part in ipairs(parts) do
       if i > 1 then
-        chunks[#chunks + 1] = { " · ", "BufferChatMeta" }
+        chunks[#chunks + 1] = { " · ", "HuddleMeta" }
       end
-      chunks[#chunks + 1] = { part[1], part[2] or "BufferChatMeta" }
+      chunks[#chunks + 1] = { part[1], part[2] or "HuddleMeta" }
       if part.drop and (not worst or part.drop > parts[worst].drop) then
         worst = i
       end
@@ -544,44 +544,44 @@ local function join_meta(parts, room)
   end
 end
 
-local TOKEN_GROUPS = { ref = "BufferChatRef", dep = "BufferChatDep", command = "BufferChatCmd" }
+local TOKEN_GROUPS = { ref = "HuddleRef", dep = "HuddleDep", command = "HuddleCmd" }
 
 ---Highlight mentions, references to answers, `after:`, and commands in the text of a message.
----@param hls buffer_chat.Highlight[]
+---@param hls huddle.Highlight[]
 ---@param lines string[]
 ---@param first_row integer
----@param channel buffer_chat.Group
+---@param channel huddle.Group
 ---@param agent_groups table<string, string>
 function M.add_token_hls(hls, lines, first_row, channel, agent_groups)
   local names = vim.tbl_keys(channel.topics or {})
   table.sort(names)
-  for _, token in ipairs(require("buffer-chat.group").tokens(lines, names)) do
+  for _, token in ipairs(require("huddle.group").tokens(lines, names)) do
     local group = TOKEN_GROUPS[token.kind]
     if token.name == "all" then
-      group = "BufferChatMentionAll"
+      group = "HuddleMentionAll"
     elseif token.kind == "mention" then
-      group = agent_groups[token.name] and (agent_groups[token.name] .. "Mention") or "BufferChatMention"
+      group = agent_groups[token.name] and (agent_groups[token.name] .. "Mention") or "HuddleMention"
     end
     hls[#hls + 1] = { row = first_row + token.line - 1, col_start = token.col_start, col_end = token.col_end, hl_group = group, priority = 205 }
   end
 end
 
 local STATUS_ICONS = {
-  queued = { "◷ ", "BufferChatPermission" },
-  blocked = { "⊘ ", "BufferChatError" },
-  failed = { "✖ ", "BufferChatError" },
-  dropped = { "✖ ", "BufferChatError" },
-  cancelled = { "— ", "BufferChatMuted" },
-  stopped = { "— ", "BufferChatMuted" },
+  queued = { "◷ ", "HuddlePermission" },
+  blocked = { "⊘ ", "HuddleError" },
+  failed = { "✖ ", "HuddleError" },
+  dropped = { "✖ ", "HuddleError" },
+  cancelled = { "— ", "HuddleMuted" },
+  stopped = { "— ", "HuddleMuted" },
 }
 
 local TOOL_ICONS = {
-  completed = { "✓ ", "BufferChatToolOk" },
-  failed = { "✖ ", "BufferChatError" },
+  completed = { "✓ ", "HuddleToolOk" },
+  failed = { "✖ ", "HuddleError" },
 }
 
 ---The help in an empty channel: a card with three lines.
----@param session buffer_chat.Group
+---@param session huddle.Group
 ---@return string[] lines, string title
 local function channel_card(session)
   local km = config.options.keymaps
@@ -610,9 +610,9 @@ local function channel_card(session)
   return card, "#" .. (session.channel or "channel")
 end
 
----@param session buffer_chat.Session
----@param opts? buffer_chat.TranscriptOpts
----@return string[], buffer_chat.Highlight[], buffer_chat.BlockRange[], buffer_chat.AnimTarget[], buffer_chat.Decoration[], buffer_chat.TranscriptExtra
+---@param session huddle.Session
+---@param opts? huddle.TranscriptOpts
+---@return string[], huddle.Highlight[], huddle.BlockRange[], huddle.AnimTarget[], huddle.Decoration[], huddle.TranscriptExtra
 function M.build_transcript(session, opts)
   local width = opts and opts.width or 80
   local channel = session.is_group and session or opts and opts.channel or nil
@@ -649,12 +649,12 @@ function M.build_transcript(session, opts)
     end
   end
 
-  local header = "# Buffer Chat · " .. (session.is_group and "channel" or session.provider_name)
+  local header = "# Huddle · " .. (session.is_group and "channel" or session.provider_name)
   if session.title and session.title ~= "" then
     header = header .. " · " .. session.title
   end
   push_line(lines, header)
-  hls[#hls + 1] = { row = 0, col_start = 0, col_end = -1, hl_group = "BufferChatTitle" }
+  hls[#hls + 1] = { row = 0, col_start = 0, col_end = -1, hl_group = "HuddleTitle" }
 
   local km = config.options.keymaps
   local hints = {}
@@ -678,7 +678,7 @@ function M.build_transcript(session, opts)
   if hint_line ~= "" then
     local row = #lines
     push_line(lines, hint_line)
-    hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+    hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
   end
   lines[#lines + 1] = ""
 
@@ -694,12 +694,12 @@ function M.build_transcript(session, opts)
     for _, l in ipairs(card) do
       local row = #lines
       lines[row + 1] = l
-      hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+      hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
       texts[#texts + 1] = { row = row, lines = { l } }
       if framed then
         local pad = (" "):rep(inner - vim.fn.strdisplaywidth(l))
-        decor[#decor + 1] = { row = row, col = 0, virt_text = { { "│ ", "BufferChatSeparator" } }, virt_text_pos = "inline" }
-        decor[#decor + 1] = { row = row, col = #l, virt_text = { { pad .. " │", "BufferChatSeparator" } }, virt_text_pos = "inline" }
+        decor[#decor + 1] = { row = row, col = 0, virt_text = { { "│ ", "HuddleSeparator" } }, virt_text_pos = "inline" }
+        decor[#decor + 1] = { row = row, col = #l, virt_text = { { pad .. " │", "HuddleSeparator" } }, virt_text_pos = "inline" }
       end
     end
     if framed then
@@ -707,17 +707,17 @@ function M.build_transcript(session, opts)
       decor[#decor + 1] = {
         row = first,
         col = 0,
-        virt_lines = { { { "╭─ ", "BufferChatSeparator" }, { title, "BufferChatTitle" }, { " " .. rest .. "╮", "BufferChatSeparator" } } },
+        virt_lines = { { { "╭─ ", "HuddleSeparator" }, { title, "HuddleTitle" }, { " " .. rest .. "╮", "HuddleSeparator" } } },
         virt_lines_above = true,
       }
-      decor[#decor + 1] = { row = #lines - 1, col = 0, virt_lines = { { { "╰" .. ("─"):rep(inner + 2) .. "╯", "BufferChatSeparator" } } } }
+      decor[#decor + 1] = { row = #lines - 1, col = 0, virt_lines = { { { "╰" .. ("─"):rep(inner + 2) .. "╯", "HuddleSeparator" } } } }
     end
     lines[#lines + 1] = ""
   elseif #session.blocks == 0 then
     local row = #lines
     local msg = session.state == "starting" and "Starting CLI session..." or "Session ready. Write a message below."
     lines[#lines + 1] = msg
-    hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+    hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
     lines[#lines + 1] = ""
   end
 
@@ -761,7 +761,7 @@ function M.build_transcript(session, opts)
   local agent_groups, agent_count = {}, 0
   local function agent_group(name)
     if not agent_groups[name] then
-      agent_groups[name] = "BufferChatAgent" .. (agent_count % AGENT_COLORS + 1)
+      agent_groups[name] = "HuddleAgent" .. (agent_count % AGENT_COLORS + 1)
       agent_count = agent_count + 1
     end
     return agent_groups[name]
@@ -794,7 +794,7 @@ function M.build_transcript(session, opts)
         parts[#parts + 1] = { "#r" .. turn.reply_id }
       end
       if blk.status == "running" then
-        parts[#parts + 1] = { "live", "BufferChatThinking", drop = 1 }
+        parts[#parts + 1] = { "live", "HuddleThinking", drop = 1 }
       elseif blk.hidden and turn.took then
         parts[#parts + 1] = { turn.took, drop = 2 }
       end
@@ -805,7 +805,7 @@ function M.build_transcript(session, opts)
         parts[#parts + 1] = { clock(turn.ended_at), drop = 3 }
       end
       if link then
-        parts[#parts + 1] = { "log ↗", "BufferChatPath" }
+        parts[#parts + 1] = { "log ↗", "HuddlePath" }
       end
       local room = width - used - 1
       titles[#titles + 1] = {
@@ -836,11 +836,11 @@ function M.build_transcript(session, opts)
       })[blk.steer]
       title_row = hdr_row
       lines[#lines + 1] = "## You" .. (steer_label or "") .. (blk.recalled and " (recalled)" or blk.edited and " (edited)" or "")
-      local used = title_hl(hdr_row, lines[hdr_row + 1], blk.recalled and "BufferChatRecalled" or "BufferChatUser")
+      local used = title_hl(hdr_row, lines[hdr_row + 1], blk.recalled and "HuddleRecalled" or "HuddleUser")
       local mark = blk.recalled and " · recalled" or blk.edited and " · edited"
       if mark then
         local to = #lines[hdr_row + 1]
-        replace_text(hdr_row, to - #mark + 1, to, { { mark, "BufferChatMeta" } })
+        replace_text(hdr_row, to - #mark + 1, to, { { mark, "HuddleMeta" } })
       end
       local parts = {}
       if blk.to and not blk.recalled then
@@ -848,11 +848,11 @@ function M.build_transcript(session, opts)
           local route = {}
           for i = 1, math.min(3, #blk.to) do
             local name = blk.to[i]
-            route[#route + 1] = { i == 1 and "  → " or ", ", "BufferChatMeta" }
+            route[#route + 1] = { i == 1 and "  → " or ", ", "HuddleMeta" }
             route[#route + 1] = { name, agent_group(name) }
           end
           if #blk.to > 3 then
-            route[#route + 1] = { " +" .. #blk.to - 3, "BufferChatMeta" }
+            route[#route + 1] = { " +" .. #blk.to - 3, "HuddleMeta" }
           end
           decor[#decor + 1] = { row = hdr_row, col = #"## You", virt_text = route, virt_text_pos = "inline", hl_mode = "combine" }
           used = used + M.chunks_width(route)
@@ -870,7 +870,7 @@ function M.build_transcript(session, opts)
       local room = width - used - 1
       titles[#titles + 1] = { row = hdr_row, last_row = #lines - 1, block_id = blk.id, meta = join_meta(parts, room), room = room }
       for row = hdr_row + 1, #lines - 1 do
-        hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "BufferChatUserLine", behind = true }
+        hls[#hls + 1] = { row = row, col_start = 0, col_end = -1, hl_group = "HuddleUserLine", behind = true }
       end
     elseif blk.kind == "assistant" or blk.kind == "thought" or blk.kind == "tool_call" or blk.kind == "plan" then
       if not assistant_header_shown then
@@ -900,11 +900,11 @@ function M.build_transcript(session, opts)
         local arrow = blk.expanded and "▾" or "▸"
         local prefix = arrow .. " "
         local label = string.format("Thought (%d lines)", #tlines)
-        local label_hl = is_active_thought and "BufferChatThinking" or "BufferChatThoughtHeader"
+        local label_hl = is_active_thought and "HuddleThinking" or "HuddleThoughtHeader"
         if blk.expanded then
           lines[#lines + 1] = prefix .. label
           local shown = lines[hdr_row + 1] or ""
-          hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = math.min(#shown, #arrow), hl_group = "BufferChatMuted", priority = 200 }
+          hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = math.min(#shown, #arrow), hl_group = "HuddleMuted", priority = 200 }
           hls[#hls + 1] = { row = hdr_row, col_start = math.min(#shown, #prefix), col_end = math.min(#shown, #prefix + #label), hl_group = label_hl, priority = 200 }
           if is_active_thought then
             anim_targets[#anim_targets + 1] = {
@@ -918,12 +918,12 @@ function M.build_transcript(session, opts)
           for _, l in ipairs(tlines) do
             local r = #lines
             lines[#lines + 1] = "  " .. l
-            hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatThought" }
+            hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "HuddleThought" }
             if not blk.parent_id then
               decor[#decor + 1] = {
                 row = r,
                 col = 0,
-                virt_text = { { "│", "BufferChatThoughtBorder" } },
+                virt_text = { { "│", "HuddleThoughtBorder" } },
                 virt_text_pos = "overlay",
                 priority = 200,
               }
@@ -945,10 +945,10 @@ function M.build_transcript(session, opts)
           end
           push_line(lines, summary)
           local shown = lines[hdr_row + 1] or ""
-          hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = math.min(#shown, #arrow), hl_group = "BufferChatMuted", priority = 200 }
+          hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = math.min(#shown, #arrow), hl_group = "HuddleMuted", priority = 200 }
           hls[#hls + 1] = { row = hdr_row, col_start = math.min(#shown, #prefix), col_end = math.min(#shown, #prefix + #label), hl_group = label_hl, priority = 200 }
           if preview ~= "" and #shown > #prefix + #label then
-            hls[#hls + 1] = { row = hdr_row, col_start = #prefix + #label, col_end = #shown, hl_group = "BufferChatThought", priority = 200 }
+            hls[#hls + 1] = { row = hdr_row, col_start = #prefix + #label, col_end = #shown, hl_group = "HuddleThought", priority = 200 }
           end
           if is_active_thought then
             anim_targets[#anim_targets + 1] = {
@@ -987,17 +987,17 @@ function M.build_transcript(session, opts)
         local line = prefix .. title .. suffix
         push_line(lines, line)
         local shown_hdr = lines[hdr_row + 1] or ""
-        hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = math.min(#shown_hdr, #arrow), hl_group = "BufferChatMuted", priority = 200 }
+        hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = math.min(#shown_hdr, #arrow), hl_group = "HuddleMuted", priority = 200 }
         hls[#hls + 1] = { row = hdr_row, col_start = math.min(#shown_hdr, badge_start), col_end = math.min(#shown_hdr, badge_end), hl_group = status_hl(st), priority = 200 }
         add_tool_title_hl(hls, hdr_row, shown_hdr, #prefix, title, blk.tool_kind, blk.locations)
         local suffix_start = #prefix + #title
         if #suffix > 0 and #shown_hdr > suffix_start then
           local suffix_end = math.min(#shown_hdr, suffix_start + #suffix)
-          hls[#hls + 1] = { row = hdr_row, col_start = suffix_start, col_end = suffix_end, hl_group = "BufferChatMuted", priority = 200 }
+          hls[#hls + 1] = { row = hdr_row, col_start = suffix_start, col_end = suffix_end, hl_group = "HuddleMuted", priority = 200 }
           if exit_part then
             local s_pos, e_pos = shown_hdr:find(exit_part, suffix_start + 1, true)
             if s_pos and e_pos and e_pos <= suffix_end then
-              hls[#hls + 1] = { row = hdr_row, col_start = s_pos - 1, col_end = e_pos, hl_group = "BufferChatError", priority = 210 }
+              hls[#hls + 1] = { row = hdr_row, col_start = s_pos - 1, col_end = e_pos, hl_group = "HuddleError", priority = 210 }
             end
           end
         end
@@ -1019,7 +1019,7 @@ function M.build_transcript(session, opts)
             decor[#decor + 1] = {
               row = hdr_row,
               col = 0,
-              virt_text = { { string.format("  %.1fs", dur), "BufferChatMuted" } },
+              virt_text = { { string.format("  %.1fs", dur), "HuddleMuted" } },
               virt_text_pos = "eol",
               priority = 200,
             }
@@ -1040,7 +1040,7 @@ function M.build_transcript(session, opts)
             if #locs > 0 then
               local r = #lines
               push_line(lines, "  files: " .. table.concat(locs, ", "))
-              hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+              hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
               add_files_line_hl(hls, r, lines[r + 1] or "")
             end
           end
@@ -1051,7 +1051,7 @@ function M.build_transcript(session, opts)
             if #in_lines > 0 then
               local r = #lines
               lines[#lines + 1] = "  input:"
-              hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+              hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
               push_fenced(lines, "json", in_lines, trunc, omitted)
             end
           end
@@ -1066,7 +1066,7 @@ function M.build_transcript(session, opts)
             if #out_lines > 0 then
               local r = #lines
               lines[#lines + 1] = "  output:"
-              hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+              hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
               local lang = type(blk.raw_output) == "string" and "text" or "json"
               push_fenced(lines, lang, out_lines, trunc, omitted)
             end
@@ -1075,7 +1075,7 @@ function M.build_transcript(session, opts)
       elseif blk.kind == "plan" then
         local hdr_row = #lines
         lines[#lines + 1] = "Plan:"
-        hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "BufferChatTitle" }
+        hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "HuddleTitle" }
         for _, entry in ipairs(blk.entries or {}) do
           if type(entry) == "table" then
             local mark = "[ ]"
@@ -1087,9 +1087,9 @@ function M.build_transcript(session, opts)
             local r = #lines
             push_line(lines, string.format("  %s %s", mark, tostring(entry.content or "")))
             if entry.status == "completed" then
-              hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+              hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
             elseif entry.status == "in_progress" then
-              hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatToolRunning" }
+              hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "HuddleToolRunning" }
             end
           end
         end
@@ -1103,18 +1103,18 @@ function M.build_transcript(session, opts)
       if blk.is_question then
         if blk.perm_state == "pending" then
           lines[#lines + 1] = "### Question"
-          hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "BufferChatPermission" }
+          hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "HuddlePermission" }
           for qi, q in ipairs(blk.questions or {}) do
             local qr = #lines
             local qprefix = #blk.questions > 1 and (tostring(qi) .. ". ") or ""
             local msuffix = q.is_multi_select and " (multi-select)" or ""
             push_line(lines, qprefix .. tostring(q.question or q.header or "Question") .. msuffix)
-            hls[#hls + 1] = { row = qr, col_start = 0, col_end = -1, hl_group = "BufferChatTitle" }
+            hls[#hls + 1] = { row = qr, col_start = 0, col_end = -1, hl_group = "HuddleTitle" }
             for oi, opt in ipairs(q.options or {}) do
               local r = #lines
               local desc = (type(opt.description) == "string" and opt.description ~= "") and (" — " .. opt.description) or ""
               push_line(lines, string.format("  [%d] %s%s", oi, tostring(opt.label or opt.name or (opt.value ~= nil and opt.value or "")), desc))
-              hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatPermission" }
+              hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "HuddlePermission" }
             end
           end
           local r = #lines
@@ -1127,17 +1127,17 @@ function M.build_transcript(session, opts)
           end
           if #act_hints > 0 then
             push_line(lines, "Action: " .. table.concat(act_hints, " · "))
-            hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+            hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
           end
         else
           local marker = blk.perm_state == "resolved" and "✓" or "✗"
           push_line(lines, string.format("%s Question: %s — %s", marker, tostring(title), tostring(blk.chosen_label or blk.perm_state)))
-          local group = blk.perm_state == "resolved" and "BufferChatToolOk" or "BufferChatMuted"
+          local group = blk.perm_state == "resolved" and "HuddleToolOk" or "HuddleMuted"
           hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = group }
         end
       elseif blk.perm_state == "pending" then
         lines[#lines + 1] = "### Permission Required"
-        hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "BufferChatPermission" }
+        hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = "HuddlePermission" }
         local title_row = #lines
         push_line(lines, tostring(title))
         add_permission_title_hl(hls, title_row, lines[title_row + 1] or "")
@@ -1175,7 +1175,7 @@ function M.build_transcript(session, opts)
           end
           local r = #lines
           push_line(lines, string.format("  [%d] %s (%s)", idx, tostring(opt.name or opt.optionId), tostring(opt.kind or "")))
-          hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatPermission" }
+          hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "HuddlePermission" }
         end
         local r = #lines
         local act_hints = {}
@@ -1196,37 +1196,37 @@ function M.build_transcript(session, opts)
         end
         if #act_hints > 0 then
           push_line(lines, "Action: " .. table.concat(act_hints, " · "))
-          hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+          hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
         end
       else
         local marker = blk.perm_state == "resolved" and "✓" or "✗"
         push_line(lines, string.format("%s Permission: %s — %s", marker, tostring(title), tostring(blk.chosen_label or blk.perm_state)))
-        local group = blk.perm_state == "resolved" and "BufferChatToolOk" or "BufferChatMuted"
+        local group = blk.perm_state == "resolved" and "HuddleToolOk" or "HuddleMuted"
         hls[#hls + 1] = { row = hdr_row, col_start = 0, col_end = -1, hl_group = group }
       end
       if blk.perm_state == "pending" then
         local line = ("─"):rep(math.max(8, math.min(width, 80) - 4))
         for row = start_row, #lines - 1 do
-          decor[#decor + 1] = { row = row, col = 0, virt_text = { { "│ ", "BufferChatCardBorder" } }, virt_text_pos = "inline", priority = 150 }
+          decor[#decor + 1] = { row = row, col = 0, virt_text = { { "│ ", "HuddleCardBorder" } }, virt_text_pos = "inline", priority = 150 }
         end
         local rail = { "▎ ", agent_group(speaker) }
-        decor[#decor + 1] = { row = start_row, col = 0, virt_lines = { { rail, { "╭" .. line, "BufferChatCardBorder" } } }, virt_lines_above = true }
-        decor[#decor + 1] = { row = #lines - 1, col = 0, virt_lines = { { rail, { "╰" .. line, "BufferChatCardBorder" } } } }
+        decor[#decor + 1] = { row = start_row, col = 0, virt_lines = { { rail, { "╭" .. line, "HuddleCardBorder" } } }, virt_lines_above = true }
+        decor[#decor + 1] = { row = #lines - 1, col = 0, virt_lines = { { rail, { "╰" .. line, "HuddleCardBorder" } } } }
       end
     elseif blk.kind == "changes" then
       lines[#lines + 1] = ""
       start_row = #lines
       local hint = km.changed_files and (" · " .. km.changed_files .. " list") or ""
       push_line(lines, string.format("Edited %d file%s%s", #blk.files, #blk.files == 1 and "" or "s", hint))
-      hls[#hls + 1] = { row = start_row, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+      hls[#hls + 1] = { row = start_row, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
       for _, file in ipairs(blk.files) do
         local row = #lines
         local counts = file.note or string.format("+%d -%d", file.added, file.removed)
         local unsaved = file.unsaved and "  (this file has unsaved changes in Neovim)" or ""
         push_line(lines, "  " .. file.path .. "  " .. counts .. unsaved)
-        hls[#hls + 1] = { row = row, col_start = 2, col_end = 2 + #file.path, hl_group = "BufferChatPath" }
+        hls[#hls + 1] = { row = row, col_start = 2, col_end = 2 + #file.path, hl_group = "HuddlePath" }
         if unsaved ~= "" then
-          hls[#hls + 1] = { row = row, col_start = #lines[row + 1] - #unsaved, col_end = #lines[row + 1], hl_group = "BufferChatError" }
+          hls[#hls + 1] = { row = row, col_start = #lines[row + 1] - #unsaved, col_end = #lines[row + 1], hl_group = "HuddleError" }
         end
       end
     elseif blk.kind == "status" and not blk.hidden then
@@ -1237,7 +1237,7 @@ function M.build_transcript(session, opts)
       if STATUS_ICONS[blk.status] then
         decor[#decor + 1] = { row = start_row, col = 0, virt_text = { STATUS_ICONS[blk.status] }, virt_text_pos = "inline", priority = 150 }
       end
-      local hl = blk.level == "error" and "BufferChatError" or (blk.active and "BufferChatThinking" or "BufferChatMuted")
+      local hl = blk.level == "error" and "HuddleError" or (blk.active and "HuddleThinking" or "HuddleMuted")
       hls[#hls + 1] = { row = start_row, col_start = 0, col_end = #blk.text, hl_group = hl }
       if blk.active then
         anim_targets[#anim_targets + 1] = {
@@ -1254,10 +1254,10 @@ function M.build_transcript(session, opts)
       if blk.tag == "compaction" then
         local text = tostring(blk.text or "Context compacted")
         lines[#lines + 1] = "─── " .. text .. " ───"
-        hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatMuted" }
+        hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "HuddleMuted" }
       else
         local prefix = blk.level == "error" and "Error: " or (blk.level == "warn" and "Warning: " or "Note: ")
-        local hl = blk.level == "error" and "BufferChatError" or (blk.level == "warn" and "BufferChatPermission" or "BufferChatMuted")
+        local hl = blk.level == "error" and "HuddleError" or (blk.level == "warn" and "HuddlePermission" or "HuddleMuted")
         local nlines = util.split_lines(prefix .. util.strip_ansi(blk.text or ""))
         for i, l in ipairs(nlines) do
           lines[#lines + 1] = l
@@ -1309,7 +1309,7 @@ function M.build_transcript(session, opts)
 
     local owner, rail = nil, nil
     if blk.kind == "user" then
-      owner, rail = blk, blk.recalled and "BufferChatRecalled" or "BufferChatUser"
+      owner, rail = blk, blk.recalled and "HuddleRecalled" or "HuddleUser"
     elseif turn or (blk.kind ~= "notice" and blk.kind ~= "status") then
       owner, rail = turn or "assistant", agent_group(speaker)
     end
@@ -1348,7 +1348,7 @@ function M.build_transcript(session, opts)
     if prev_owner == "assistant" then
       rails[r - 1] = rails[r]
     end
-    hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "BufferChatThinking" }
+    hls[#hls + 1] = { row = r, col_start = 0, col_end = -1, hl_group = "HuddleThinking" }
     anim_targets[#anim_targets + 1] = {
       row = r,
       kind = "thinking",
@@ -1387,15 +1387,15 @@ local function spinner_at(frame)
 end
 
 local AGENT_DOTS = {
-  permission = { "▲", "BufferChatPermission" },
-  waiting = { "◷", "BufferChatPermission" },
-  blocked = { "⊘", "BufferChatError" },
+  permission = { "▲", "HuddlePermission" },
+  waiting = { "◷", "HuddlePermission" },
+  blocked = { "⊘", "HuddleError" },
   idle = { "●" },
-  stopped = { "○", "BufferChatMuted" },
+  stopped = { "○", "HuddleMuted" },
 }
 local MAX_WINBAR_AGENTS = 4
 
----@param group buffer_chat.Group
+---@param group huddle.Group
 ---@param frame? integer
 ---@param agent_groups table<string, string>
 ---@return string
@@ -1411,17 +1411,17 @@ local function channel_winbar(group, frame, agent_groups)
       end
     end
   end
-  local out = { winbar_item(" # " .. group.channel .. " ", "BufferChatUserAvatar"), winbar_item(" ", "BufferChatMeta") }
+  local out = { winbar_item(" # " .. group.channel .. " ", "HuddleUserAvatar"), winbar_item(" ", "HuddleMeta") }
   for i, agent in ipairs(info.agents) do
     if shown[i] then
-      local color = agent_groups[agent.name] or "BufferChatMeta"
-      local dot = AGENT_DOTS[agent.status] or { spinner_at(frame), "BufferChatThinking" }
+      local color = agent_groups[agent.name] or "HuddleMeta"
+      local dot = AGENT_DOTS[agent.status] or { spinner_at(frame), "HuddleThinking" }
       out[#out + 1] = winbar_item(" " .. dot[1] .. " ", dot[2] or color)
-      out[#out + 1] = winbar_item(agent.name .. " ", agent.status == "stopped" and "BufferChatMuted" or color)
+      out[#out + 1] = winbar_item(agent.name .. " ", agent.status == "stopped" and "HuddleMuted" or color)
     end
   end
   if #info.agents > MAX_WINBAR_AGENTS then
-    out[#out + 1] = winbar_item(" +" .. #info.agents - MAX_WINBAR_AGENTS, "BufferChatMeta")
+    out[#out + 1] = winbar_item(" +" .. #info.agents - MAX_WINBAR_AGENTS, "HuddleMeta")
   end
   local right = {}
   if info.others > 0 then
@@ -1430,11 +1430,11 @@ local function channel_winbar(group, frame, agent_groups)
   if info.running > 0 then
     right[#right + 1] = info.running .. " running"
   end
-  out[#out + 1] = "%<%=" .. winbar_item(table.concat(right, " · ") .. " ", "BufferChatMeta")
+  out[#out + 1] = "%<%=" .. winbar_item(table.concat(right, " · ") .. " ", "HuddleMeta")
   return table.concat(out)
 end
 
----@param session buffer_chat.Session|buffer_chat.Group
+---@param session huddle.Session|huddle.Group
 ---@param frame? integer of the animation
 ---@param agent_groups? table<string, string>
 ---@return string
@@ -1442,8 +1442,8 @@ function M.build_winbar(session, frame, agent_groups)
   if session.is_group then
     return channel_winbar(session, frame, agent_groups or {})
   end
-  local title = winbar_item(avatar(session.provider_name), "BufferChatAgent1Avatar")
-    .. winbar_item(" " .. (session.group_name or session.provider_name) .. "  ", "BufferChatAgent1")
+  local title = winbar_item(avatar(session.provider_name), "HuddleAgent1Avatar")
+    .. winbar_item(" " .. (session.group_name or session.provider_name) .. "  ", "HuddleAgent1")
   local options = {}
   for _, label in ipairs({ session:model_label(), session:mode_label() }) do
     if label ~= "" then
@@ -1459,20 +1459,20 @@ function M.build_winbar(session, frame, agent_groups)
   if session.usage and type(session.usage.cost) == "number" and session.usage.cost > 0 then
     right[#right + 1] = string.format(session.usage.cost >= 0.01 and "$%.2f" or "$%.4f", session.usage.cost)
   end
-  local dot, group = "●", "BufferChatToolOk"
+  local dot, group = "●", "HuddleToolOk"
   if session.state == "permission" then
-    dot, group = "▲", "BufferChatPermission"
+    dot, group = "▲", "HuddlePermission"
   elseif session.state == "error" then
-    dot, group = "✖", "BufferChatError"
+    dot, group = "✖", "HuddleError"
   elseif session.state == "stopped" then
-    dot, group = "○", "BufferChatMuted"
+    dot, group = "○", "HuddleMuted"
   elseif session.state ~= "idle" then
-    dot, group = spinner_at(frame), "BufferChatThinking"
+    dot, group = spinner_at(frame), "HuddleThinking"
   end
   return title
-    .. winbar_item(table.concat(options, " · "), "BufferChatMeta")
+    .. winbar_item(table.concat(options, " · "), "HuddleMeta")
     .. "%<%="
-    .. winbar_item(table.concat(right, " · ") .. "  ", "BufferChatMeta")
+    .. winbar_item(table.concat(right, " · ") .. "  ", "HuddleMeta")
     .. winbar_item(dot .. " " .. session.state .. " ", group)
 end
 
@@ -1547,7 +1547,7 @@ local function shimmer_group(prefix, char_idx, char_count, frame)
   return prefix .. tostring(idx)
 end
 
----@param target buffer_chat.AnimTarget
+---@param target huddle.AnimTarget
 ---@param line string
 ---@param frame integer
 ---@param now_ns integer
@@ -1561,8 +1561,8 @@ function M.build_animation_extmarks(target, line, frame, now_ns)
 
   local spinner = M.SPINNER_FRAMES[(frame % #M.SPINNER_FRAMES) + 1]
   local is_tool = (target.kind == "tool")
-  local ramp_prefix = is_tool and "BufferChatToolShimmer" or "BufferChatThinkingShimmer"
-  local spinner_hl = is_tool and "BufferChatToolSpinner" or (ramp_prefix .. tostring(SHIMMER_STOPS))
+  local ramp_prefix = is_tool and "HuddleToolShimmer" or "HuddleThinkingShimmer"
+  local spinner_hl = is_tool and "HuddleToolSpinner" or (ramp_prefix .. tostring(SHIMMER_STOPS))
 
   if target.spinner_col ~= nil and target.spinner_col >= 0 and target.spinner_col <= line_len then
     marks[#marks + 1] = {
@@ -1615,7 +1615,7 @@ function M.build_animation_extmarks(target, line, frame, now_ns)
   if type(target.started_ns) == "number" and now_ns > target.started_ns then
     local elapsed = (now_ns - target.started_ns) / 1e9
     if elapsed >= 0.3 then
-      virt_eol[#virt_eol + 1] = { string.format("  %.1fs", elapsed), "BufferChatMuted" }
+      virt_eol[#virt_eol + 1] = { string.format("  %.1fs", elapsed), "HuddleMuted" }
     end
   end
   if is_tool then
@@ -1722,21 +1722,21 @@ local function set_speaker_highlights()
     vim.api.nvim_set_hl(0, name .. "Line", { bg = fg and blend_rgb(bg, fg, tint) or nil, default = true })
   end
 
-  for name, source in pairs({ BufferChatRef = "Directory", BufferChatDep = "DiagnosticWarn", BufferChatCmd = "Keyword" }) do
+  for name, source in pairs({ HuddleRef = "Directory", HuddleDep = "DiagnosticWarn", HuddleCmd = "Keyword" }) do
     local fg = resolve_hl_fg(source)
     chip(name, fg and readable_rgb(fg, bg, text_fg), 0.12, false)
   end
-  chip("BufferChatMention", text_fg, 0.12, true)
+  chip("HuddleMention", text_fg, 0.12, true)
   local everyone = resolve_hl_fg("Special")
-  chip("BufferChatMentionAll", everyone and readable_rgb(everyone, bg, text_fg), 0.16, true)
+  chip("HuddleMentionAll", everyone and readable_rgb(everyone, bg, text_fg), 0.16, true)
 
-  define("BufferChatUser", "BufferChatRoleUser", 0.08)
-  define("BufferChatRecalled", "Comment", 0)
+  define("HuddleUser", "HuddleRoleUser", 0.08)
+  define("HuddleRecalled", "Comment", 0)
 
-  local used = { resolve_hl_fg("BufferChatRoleUser") }
+  local used = { resolve_hl_fg("HuddleRoleUser") }
   local distinct, rest = {}, {}
   for _, source in ipairs({
-    "BufferChatRoleAssistant",
+    "HuddleRoleAssistant",
     "String",
     "Constant",
     "Type",
@@ -1760,33 +1760,33 @@ local function set_speaker_highlights()
   end
   vim.list_extend(distinct, rest)
   for i = 1, AGENT_COLORS do
-    define("BufferChatAgent" .. i, distinct[i], 0.06)
+    define("HuddleAgent" .. i, distinct[i], 0.06)
   end
 end
 
 function M.setup_highlights()
   local defs = {
-    BufferChatTitle = { link = "Title" },
-    BufferChatRoleUser = { link = "Function" },
-    BufferChatRoleAssistant = { link = "Keyword" },
-    BufferChatThought = { link = "Comment" },
-    BufferChatThoughtHeader = { link = "SpecialComment" },
-    BufferChatThoughtBorder = { link = "NonText" },
-    BufferChatThinking = { link = "DiagnosticInfo" },
-    BufferChatToolOk = { link = "DiagnosticOk" },
-    BufferChatToolRunning = { link = "DiagnosticInfo" },
-    BufferChatToolSpinner = { link = "Special" },
-    BufferChatShell = { link = "Special" },
-    BufferChatPath = { link = "Directory" },
-    BufferChatPermission = { link = "DiagnosticWarn" },
-    BufferChatError = { link = "DiagnosticError" },
-    BufferChatMuted = { link = "Comment" },
-    BufferChatMeta = { link = "Comment" },
-    BufferChatActionHint = { link = "Comment" },
-    BufferChatCardBorder = { link = "DiagnosticWarn" },
-    BufferChatComposerEdit = { link = "DiagnosticWarn" },
-    BufferChatSeparator = { link = "NonText" },
-    BufferChatPromptHeader = { link = "BufferChatUser" },
+    HuddleTitle = { link = "Title" },
+    HuddleRoleUser = { link = "Function" },
+    HuddleRoleAssistant = { link = "Keyword" },
+    HuddleThought = { link = "Comment" },
+    HuddleThoughtHeader = { link = "SpecialComment" },
+    HuddleThoughtBorder = { link = "NonText" },
+    HuddleThinking = { link = "DiagnosticInfo" },
+    HuddleToolOk = { link = "DiagnosticOk" },
+    HuddleToolRunning = { link = "DiagnosticInfo" },
+    HuddleToolSpinner = { link = "Special" },
+    HuddleShell = { link = "Special" },
+    HuddlePath = { link = "Directory" },
+    HuddlePermission = { link = "DiagnosticWarn" },
+    HuddleError = { link = "DiagnosticError" },
+    HuddleMuted = { link = "Comment" },
+    HuddleMeta = { link = "Comment" },
+    HuddleActionHint = { link = "Comment" },
+    HuddleCardBorder = { link = "DiagnosticWarn" },
+    HuddleComposerEdit = { link = "DiagnosticWarn" },
+    HuddleSeparator = { link = "NonText" },
+    HuddlePromptHeader = { link = "HuddleUser" },
   }
   for name, spec in pairs(defs) do
     spec.default = true
@@ -1794,24 +1794,24 @@ function M.setup_highlights()
   end
   set_speaker_highlights()
 
-  local muted_fg = resolve_hl_fg("BufferChatMuted") or resolve_hl_fg("Comment")
-  local think_fg = resolve_hl_fg("BufferChatThinking") or resolve_hl_fg("DiagnosticInfo")
-  local tool_fg = resolve_hl_fg("BufferChatToolRunning") or resolve_hl_fg("DiagnosticInfo")
-  local accent_fg = resolve_hl_fg("BufferChatToolSpinner") or resolve_hl_fg("Special")
+  local muted_fg = resolve_hl_fg("HuddleMuted") or resolve_hl_fg("Comment")
+  local think_fg = resolve_hl_fg("HuddleThinking") or resolve_hl_fg("DiagnosticInfo")
+  local tool_fg = resolve_hl_fg("HuddleToolRunning") or resolve_hl_fg("DiagnosticInfo")
+  local accent_fg = resolve_hl_fg("HuddleToolSpinner") or resolve_hl_fg("Special")
   local normal_fg = resolve_hl_fg("Normal")
 
   local think_peak = (accent_fg and normal_fg) and blend_rgb(accent_fg, normal_fg, 0.35) or (accent_fg or normal_fg)
   local tool_peak = (tool_fg and normal_fg) and blend_rgb(tool_fg, normal_fg, 0.5) or (accent_fg or normal_fg)
 
   set_shimmer_ramp(
-    "BufferChatThinkingShimmer",
+    "HuddleThinkingShimmer",
     muted_fg,
     think_fg,
     think_peak,
     { "Comment", "Comment", "DiagnosticInfo", "Special", "Title" }
   )
   set_shimmer_ramp(
-    "BufferChatToolShimmer",
+    "HuddleToolShimmer",
     muted_fg or tool_fg,
     tool_fg,
     tool_peak,
@@ -1820,7 +1820,7 @@ function M.setup_highlights()
 
   if not hl_autocmd_registered then
     hl_autocmd_registered = true
-    local group = vim.api.nvim_create_augroup("BufferChatHighlights", { clear = true })
+    local group = vim.api.nvim_create_augroup("HuddleHighlights", { clear = true })
     vim.api.nvim_create_autocmd("ColorScheme", {
       group = group,
       callback = function()

@@ -1,5 +1,5 @@
-local jsonrpc_mod = require("buffer-chat.jsonrpc")
-local util = require("buffer-chat.util")
+local jsonrpc_mod = require("huddle.jsonrpc")
+local util = require("huddle.util")
 
 local M = {}
 
@@ -213,12 +213,12 @@ local function extract_skill_inputs(text, skills)
   return out
 end
 
----@class buffer_chat.CodexDriver
+---@class huddle.CodexDriver
 local CodexDriver = {}
 CodexDriver.__index = CodexDriver
 
 ---@param opts table
----@return buffer_chat.CodexDriver
+---@return huddle.CodexDriver
 function M.new(opts)
   local pcfg = opts.provider_cfg or {}
   local initial_mode = pcfg.initial_mode or pcfg.sandbox or "workspace-write"
@@ -345,8 +345,8 @@ function CodexDriver:start(resume_session_id, cb)
 
   self._rpc:request("initialize", {
     clientInfo = {
-      name = "buffer-chat",
-      title = "buffer-chat.nvim",
+      name = "huddle",
+      title = "huddle.nvim",
       version = "0.2.0",
     },
     capabilities = {
@@ -926,7 +926,7 @@ function CodexDriver:_on_server_request(method, params, respond)
 
   respond(nil, {
     code = -32601,
-    message = "Client capability not supported by buffer-chat: " .. tostring(method),
+    message = "Client capability not supported by huddle: " .. tostring(method),
   })
 end
 
@@ -1064,8 +1064,8 @@ function M.list_sessions(resolved, cwd, cb)
   end
   rpc:request("initialize", {
     clientInfo = {
-      name = "buffer-chat",
-      title = "buffer-chat.nvim",
+      name = "huddle",
+      title = "huddle.nvim",
       version = "0.2.0",
     },
     capabilities = { experimentalApi = true },

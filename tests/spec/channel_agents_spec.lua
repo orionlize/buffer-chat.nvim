@@ -21,7 +21,7 @@ run_test("channel: each mention opens a topic, and its number continues it", fun
     assert_true(p:find('You are "mock_claude#02"', 1, true) and p:find("- mock_claude#01 (in progress): /add mock_claude first", 1, true), p)
     assert_true(p:find('needs_reply="true">\n/add mock_claude second', 1, true) and p:find(">\nuse tabs\n", 1, true), p)
     assert_true(not p:find(">\n/add mock_claude first", 1, true), "messages of other topics are not included: " .. p)
-    h.has("## mock_claude#02 · [log](buffer-chat://mock_claude-02/")
+    h.has("## mock_claude#02 · [log](huddle://mock_claude-02/")
 
     -- after: a provider waits for all its topics.
     h.say("@mock_claude#1 after:mock_claude#1 third")
@@ -72,7 +72,7 @@ run_test("channel: each mention opens a topic, and its number continues it", fun
     h.done("mock_agy#01", "ok")
 
     local items
-    require("buffer-chat.completion").get_completions(g, "@mock_c", 0, 7, function(res) items = res.items end)
+    require("huddle.completion").get_completions(g, "@mock_c", 0, 7, function(res) items = res.items end)
     wait_for(function() return items end, 5000, "completion")
     local topic = vim.iter(items):find(function(i) return i.label == "@mock_claude#02" end)
     assert_true(topic and topic.labelDetails.description == "second", vim.inspect(topic))
@@ -111,7 +111,7 @@ run_test("channel: /add opens agents, and @ only calls those that are there", fu
     refused("@mock_claude x", "@mock_claude does not say which one: @mock_claude#01; /add mock_claude")
     local function labels(line)
       local res
-      require("buffer-chat.completion").get_completions(g, line, 0, #line, function(got) res = got end)
+      require("huddle.completion").get_completions(g, line, 0, #line, function(got) res = got end)
       wait_for(function() return res end, 5000, "completion")
       return vim.tbl_map(function(i) return i.label end, res.items)
     end
@@ -169,7 +169,7 @@ run_test("channel: /add gives an agent a name of its own", function()
     h.g.members["reviewer"]:_on_event({ type = "session", session_id = "s-1" })
     h.done("reviewer", "LOOKED")
     assert_true(h.wait_prompt("评审", 1):find("LOOKED", 1, true) ~= nil, "output of the dependency")
-    h.has("## 评审 · [log](buffer-chat://评审/")
+    h.has("## 评审 · [log](huddle://评审/")
 
     -- Numbers are not used up, names are.
     h.say("/add mock_claude plain")
@@ -223,7 +223,7 @@ run_test("channel: /add gives an agent a name of its own", function()
 
     local function labels(line)
       local res
-      require("buffer-chat.completion").get_completions(h.g, line, 0, #line, function(got) res = got end)
+      require("huddle.completion").get_completions(h.g, line, 0, #line, function(got) res = got end)
       wait_for(function() return res end, 5000, "completion")
       return vim.tbl_map(function(i) return i.label end, res.items)
     end
@@ -305,7 +305,7 @@ run_test("channel: /add all asks every provider independently", function()
     local g, parse = h.g, h.group.parse_mentions
     local everyone = { "mock_agy", "mock_claude", "mock_codex" }
     -- Only these, without the default ones: the real CLIs must not be started.
-    local options = require("buffer-chat.config").options
+    local options = require("huddle.config").options
     local all_providers = options.providers
     options.providers = {}
     for _, name in ipairs(everyone) do
@@ -362,7 +362,7 @@ run_test("channel: /add all asks every provider independently", function()
     h.done("mock_claude#04", "ok")
 
     -- Providers that are not installed are left out, and reported once.
-    local opts = require("buffer-chat.config").options.providers
+    local opts = require("huddle.config").options.providers
     local cmds = {}
     local ok, err = pcall(function()
       cmds.mock_codex, opts.mock_codex.cmd = opts.mock_codex.cmd, { "/nonexistent/cli" }
@@ -388,7 +388,7 @@ run_test("channel: /add all asks every provider independently", function()
 
     local function labels(line)
       local res
-      require("buffer-chat.completion").get_completions(g, line, 0, #line, function(r) res = r end)
+      require("huddle.completion").get_completions(g, line, 0, #line, function(r) res = r end)
       wait_for(function() return res end, 5000, "completion")
       return vim.tbl_map(function(i) return i.label end, res.items)
     end
@@ -420,7 +420,7 @@ run_test("channel: /remove takes agents out", function()
     refused("/remove @mock_codex#07", "mock_codex#07 is not in this channel")
     refused("/remove @dev please", "takes only names")
     local items
-    require("buffer-chat.completion").get_completions(g, "/remove @", 0, 9, function(res) items = res.items end)
+    require("huddle.completion").get_completions(g, "/remove @", 0, 9, function(res) items = res.items end)
     wait_for(function() return items end, 5000, "completion")
     assert_true(#items == 3 and items[1].label == "@dev", vim.inspect(items))
 
@@ -483,7 +483,7 @@ end)
 
 run_test("channel: a topic resumes its session after a restart or when its process was stopped", function()
   with_group(function(h)
-    local session_mod = require("buffer-chat.session")
+    local session_mod = require("huddle.session")
     local orig_new, started, fail = session_mod.new, {}, false
     session_mod.new = function(...)
       local s = orig_new(...)

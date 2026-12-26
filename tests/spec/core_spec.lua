@@ -1,6 +1,6 @@
 local t = require("helpers")
-local bc = require("buffer-chat")
-local util = require("buffer-chat.util")
+local bc = require("huddle")
+local util = require("huddle.util")
 
 local root = t.root
 local log_file = t.log_file
@@ -27,46 +27,59 @@ run_test("util helpers handle caps, redaction, and statusline escape", function(
 end)
 
 run_test("commands and plugin entrypoint load cleanly", function()
-  dofile(root .. "/plugin/buffer-chat.lua")
-  local global_cmds = vim.api.nvim_get_commands({})
-  local buf_only = {
-    "BufferChatSend",
-    "BufferChatStop",
-    "BufferChatConfig",
-    "BufferChatRef",
-  }
-  local removed = {
-    "BufferChatMode",
-    "BufferChatModel",
-    "BufferChatCancel",
-    "BufferChatApprove",
-  }
-  for _, name in ipairs({ "BufferChat", "BufferChatResume", "BufferChatLog" }) do
-    assert_true(global_cmds[name] ~= nil, "missing global command: " .. name)
+  dofile(root .. "/plugin/huddle.lua")
+  local function plugin_commands(cmds)
+    return vim.tbl_filter(function(name) return name:find("^Huddle") ~= nil end, vim.tbl_keys(cmds))
   end
-  for _, name in ipairs(buf_only) do
-    assert_true(global_cmds[name] == nil, "command should be buffer-local only: " .. name)
-  end
-  for _, name in ipairs(removed) do
-    assert_true(global_cmds[name] == nil, name .. " should be removed")
-  end
-
-  local regular_buf = vim.api.nvim_create_buf(false, true)
-  local regular_cmds = vim.api.nvim_buf_get_commands(regular_buf, {})
-  for _, name in ipairs(buf_only) do
-    assert_true(regular_cmds[name] == nil, "regular buffer should not have command: " .. name)
-  end
-  vim.api.nvim_buf_delete(regular_buf, { force = true })
+  assert_true(vim.deep_equal(plugin_commands(vim.api.nvim_get_commands({})), { "Huddle" }), "one global command")
 
   local v = bc.open({ provider = "mock_codex", cwd = root })
-  local chat_cmds = vim.api.nvim_buf_get_commands(v.buf, {})
-  for _, name in ipairs(buf_only) do
-    assert_true(chat_cmds[name] ~= nil, "missing buffer-local command in chat buffer: " .. name)
-  end
-  for _, name in ipairs(removed) do
-    assert_true(chat_cmds[name] == nil, name .. " should be removed from chat buffer")
-  end
+  assert_true(#plugin_commands(vim.api.nvim_buf_get_commands(v.buf, {})) == 0, "no commands of its own in a chat")
   vim.api.nvim_buf_delete(v.buf, { force = true })
+end)
+
+run_test(":Huddle runs subcommands and completes them", function()
+  local function complete(line) return vim.fn.getcompletion(line, "cmdline") end
+  assert_true(vim.deep_equal(complete("Huddle re"), { "ref", "resume" }), vim.inspect(complete("Huddle re")))
+  assert_true(vim.deep_equal(complete("Huddle chat mock_c"), { "mock_claude", "mock_codex" }), "providers")
+  assert_true(vim.deep_equal(complete("1,2Huddle resume mock_a"), { "mock_agy" }), "providers after a range")
+  assert_true(#complete("Huddle next ") == 0 and #complete("Huddle resume mock_agy ") == 0, "nothing to complete")
+
+  vim.cmd("Huddle chat mock_claude")
+  local v = require("huddle.view").get(vim.api.nvim_get_current_buf())
+  assert_true(v and v.session.provider_name == "mock_claude", "chat opens with the provider")
+
+  vim.cmd("Huddle ref")
+  assert_true(v:get_prompt_text() == "", "a chat is not a file to refer to")
+  local file = vim.fn.tempname() .. ".txt"
+  vim.fn.writefile({ "a", "b", "c" }, file)
+  vim.cmd.edit(file)
+  local file_buf = vim.api.nvim_get_current_buf()
+  vim.cmd("2,3Huddle ref")
+  local ref = "@" .. vim.fn.fnamemodify(file, ":.")
+  assert_true(v:get_prompt_text():find(ref .. ":L2-L3", 1, true) ~= nil, v:get_prompt_text())
+  v:clear_prompt()
+  vim.cmd("Huddle ref")
+  assert_true(vim.trim(v:get_prompt_text()) == ref, v:get_prompt_text())
+
+  vim.cmd("Huddle log")
+  assert_true(vim.api.nvim_buf_get_name(0) == vim.uv.fs_realpath(log_file) or vim.api.nvim_buf_get_name(0) == log_file, "log opens")
+  vim.api.nvim_buf_delete(0, { force = true })
+  vim.api.nvim_buf_delete(file_buf, { force = true })
+  vim.api.nvim_buf_delete(v.buf, { force = true })
+  os.remove(file)
+end)
+
+run_test("chats saved as buffer-chat are used until there is a huddle directory", function()
+  local state = vim.fn.tempname()
+  with_stubs(vim.fn, { stdpath = function() return state end }, function()
+    assert_true(util.state_dir() == state .. "/huddle", "new installation")
+    vim.fn.mkdir(state .. "/buffer-chat", "p")
+    assert_true(util.state_dir() == state .. "/buffer-chat", "old chats")
+    vim.fn.mkdir(state .. "/huddle", "p")
+    assert_true(util.state_dir() == state .. "/huddle", "moved")
+  end)
+  vim.fn.delete(state, "rf")
 end)
 
 run_test("debug log file records trace and redacts secrets", function()
@@ -112,7 +125,7 @@ run_test("util.extract_command_prefix generalizes safe tools and keeps dangerous
 end)
 
 run_test("jsonrpc: late, invalid and duplicate responses cannot complete another request", function()
-  local rpc = require("buffer-chat.jsonrpc").new({ cmd = {} })
+  local rpc = require("huddle.jsonrpc").new({ cmd = {} })
   local sent, results = {}, {}
   rpc._transport.send = function(_, line)
     table.insert(sent, vim.json.decode(line))
@@ -134,7 +147,7 @@ run_test("jsonrpc: late, invalid and duplicate responses cannot complete another
 end)
 
 run_test("jsonrpc: send failure releases its timer and reports the error only once", function()
-  local rpc = require("buffer-chat.jsonrpc").new({ cmd = {}, request_timeout_ms = 1000 })
+  local rpc = require("huddle.jsonrpc").new({ cmd = {}, request_timeout_ms = 1000 })
   local timer, calls, failure = nil, 0, nil
   rpc._transport.send = function(_, line)
     timer = rpc._pending[vim.json.decode(line).id].timer
@@ -149,7 +162,7 @@ run_test("jsonrpc: send failure releases its timer and reports the error only on
 end)
 
 run_test("transport: missing executable fails without leaving a writable process", function()
-  local transport = require("buffer-chat.transport")
+  local transport = require("huddle.transport")
   for _, cmd in ipairs({ {}, { vim.fn.tempname() } }) do
     local t = transport.new({ cmd = cmd, on_line = function() end })
     local ok, err = t:start()
@@ -161,7 +174,7 @@ end)
 
 run_test("transport: flushes stdout and stderr without final newlines before exit", function()
   local out, errors, exit = {}, {}, nil
-  local t = require("buffer-chat.transport").new({
+  local t = require("huddle.transport").new({
     cmd = { "python3", "-c", [[import sys
 sys.stdout.write("one\r\n\ntwo\r")
 sys.stderr.write("warning\r\ndetail")
@@ -181,7 +194,7 @@ end)
 
 run_test("transport: stop escalates once when the process ignores SIGTERM", function()
   local signals, exited = {}, false
-  local t = require("buffer-chat.transport").new({
+  local t = require("huddle.transport").new({
     cmd = { "stub" }, on_line = function() end, on_exit = function() exited = true end,
   })
   with_stubs(vim, { system = function(_, _, on_exit)
@@ -204,7 +217,7 @@ run_test("transport: stop escalates once when the process ignores SIGTERM", func
 end)
 
 run_test("health: reports configured executables, missing CLIs and unknown adapters", function()
-  local cfg = require("buffer-chat.config").options
+  local cfg = require("huddle.config").options
   local ok, warnings = {}, {}
   with_stubs(cfg, { providers = {
     found = { adapter = "codex", cmd = { "python3" } },
@@ -215,7 +228,7 @@ run_test("health: reports configured executables, missing CLIs and unknown adapt
       start = function() end, info = function() end,
       ok = function(msg) table.insert(ok, msg) end,
       warn = function(msg) table.insert(warnings, msg) end,
-    }, require("buffer-chat.health").check)
+    }, require("huddle.health").check)
   end)
   assert_true(table.concat(ok):find("provider 'found': 'python3' found", 1, true), vim.inspect(ok))
   local text = table.concat(warnings, "\n")

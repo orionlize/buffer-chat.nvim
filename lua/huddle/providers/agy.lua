@@ -6,7 +6,7 @@ local DEFAULT_AUTH_HINT = "run `agy login` to authenticate."
 ---@param name string
 ---@param cfg table
 ---@param helpers table
----@return buffer_chat.ResolvedProvider?, string?
+---@return huddle.ResolvedProvider?, string?
 function M.resolve(name, cfg, helpers)
   local base_cmd = { BIN, "acp", "--stdio" }
   local cmd, err = helpers.resolve_cli_cmd(base_cmd, cfg)

@@ -1,4 +1,4 @@
-local util = require("buffer-chat.util")
+local util = require("huddle.util")
 
 local M = {}
 
@@ -14,8 +14,8 @@ local function find_option_by_kind(options, target_kind)
   return nil
 end
 
----@param session buffer_chat.Session
----@param blk buffer_chat.Block
+---@param session huddle.Session
+---@param blk huddle.Block
 local function prompt_questions(session, blk)
   if blk._prompting then
     return
@@ -287,7 +287,7 @@ local function prompt_questions(session, blk)
   ask(1)
 end
 
----@param blk buffer_chat.Block
+---@param blk huddle.Block
 ---@return string
 local function format_permission_prompt(blk)
   local tc = blk.tool_call or {}
@@ -313,8 +313,8 @@ local function format_permission_prompt(blk)
   return "Permission: " .. title
 end
 
----@param session buffer_chat.Session
----@param blk buffer_chat.Block
+---@param session huddle.Session
+---@param blk huddle.Block
 local function reject_with_reason(session, blk)
   if blk._prompting then
     return
@@ -343,7 +343,7 @@ local function reject_with_reason(session, blk)
   end
 end
 
----@param session buffer_chat.Session
+---@param session huddle.Session
 ---@param action "allow_once"|"allow_always"|"reject"|"reject_reason"|"select"
 function M.respond(session, action)
   local blk = session.pending_permissions[1]
@@ -399,7 +399,7 @@ function M.respond(session, action)
   choices[#choices + 1] = { name = "Reject with reason...", _action = "reject_reason" }
   local ok_sel, sel_err = pcall(vim.ui.select, choices, {
     prompt = prompt,
-    kind = "buffer_chat_permission",
+    kind = "huddle_permission",
     format_item = function(item)
       local kind = item.kind and (" (" .. item.kind .. ")") or ""
       return tostring(item.name or item.optionId) .. kind

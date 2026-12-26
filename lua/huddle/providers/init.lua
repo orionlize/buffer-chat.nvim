@@ -1,6 +1,6 @@
 local M = {}
 
----@class buffer_chat.ResolvedProvider
+---@class huddle.ResolvedProvider
 ---@field name string
 ---@field adapter "agy"|"claude"|"codex"|string
 ---@field cmd string[]
@@ -10,9 +10,9 @@ local M = {}
 ---@field provider_cfg table
 
 local builtin_adapters = {
-  agy = require("buffer-chat.providers.agy"),
-  claude = require("buffer-chat.providers.claude"),
-  codex = require("buffer-chat.providers.codex"),
+  agy = require("huddle.providers.agy"),
+  claude = require("huddle.providers.claude"),
+  codex = require("huddle.providers.codex"),
 }
 
 ---@param base string[]
@@ -79,7 +79,7 @@ end
 
 ---@param name string
 ---@param cfg table
----@return buffer_chat.ResolvedProvider?, string?
+---@return huddle.ResolvedProvider?, string?
 function M.resolve(name, cfg)
   if type(cfg) ~= "table" then
     return nil, "invalid provider config for: " .. tostring(name)

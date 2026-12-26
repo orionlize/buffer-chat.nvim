@@ -1,9 +1,9 @@
 local M = {}
 
 local builtin_drivers = {
-  agy = require("buffer-chat.drivers.agy"),
-  claude = require("buffer-chat.drivers.claude"),
-  codex = require("buffer-chat.drivers.codex"),
+  agy = require("huddle.drivers.agy"),
+  claude = require("huddle.drivers.claude"),
+  codex = require("huddle.drivers.codex"),
 }
 
 ---@param adapter_name string

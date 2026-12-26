@@ -1,8 +1,8 @@
 local t = require("helpers")
-local bc = require("buffer-chat")
-local drivers = require("buffer-chat.drivers")
-local render = require("buffer-chat.render")
-local util = require("buffer-chat.util")
+local bc = require("huddle")
+local drivers = require("huddle.drivers")
+local render = require("huddle.render")
+local util = require("huddle.util")
 
 local root = t.root
 local mock_cli = t.mock_cli
@@ -325,18 +325,18 @@ run_test("resumed codex, claude, and agy sessions enforce history lock and bound
     assert_true(vim.bo[v_codex.buf].modifiable == false, "codex resume: replay should keep modifiable=false while cursor is in history")
     assert_history_locked_and_guarded(v_codex, "codex resume", { "Old question", "Old answer" }, "follow-up")
 
-    -- Invoking :BufferChatResume from a locked history line resumes in the same buffer cleanly
+    -- Invoking :Huddle resume from a locked history line resumes in the same buffer cleanly
     local old_codex_buf = v_codex.buf
     vim.api.nvim_win_set_cursor(0, { 1, 0 })
     vim.api.nvim_exec_autocmds("CursorMoved", { buffer = v_codex.buf })
     assert_true(vim.bo[v_codex.buf].modifiable == false, "precondition: cursor on locked history")
-    vim.cmd("BufferChatResume mock_codex codex-saved-1")
-    local v_cmd = require("buffer-chat.view").get(vim.api.nvim_get_current_buf())
-    assert_true(v_cmd == v_codex and v_cmd.buf == old_codex_buf, ":BufferChatResume should resume in the current buffer")
+    vim.cmd("Huddle resume mock_codex codex-saved-1")
+    local v_cmd = require("huddle.view").get(vim.api.nvim_get_current_buf())
+    assert_true(v_cmd == v_codex and v_cmd.buf == old_codex_buf, ":Huddle resume should resume in the current buffer")
     wait_for(function()
       return v_cmd.session.state == "idle" and buf_text(v_cmd.buf):find("Old answer", 1, true) ~= nil
     end, 5000, "cmd resume codex ready")
-    assert_true(vim.bo[v_cmd.buf].modifiable == true, ":BufferChatResume should leave prompt modifiable")
+    assert_true(vim.bo[v_cmd.buf].modifiable == true, ":Huddle resume should leave prompt modifiable")
 
     -- 2. Claude resume: verify new turn locks history and guards boundary
     local v_claude = bc.open({ provider = "mock_claude", cwd = root, load_session_id = "claude-saved-1" })
@@ -379,7 +379,7 @@ run_test("resumed codex, claude, and agy sessions enforce history lock and bound
 end)
 
 run_test("model_label omits effort, select_config avoids nil, and last selected model persists", function()
-  local state_mod = require("buffer-chat.state")
+  local state_mod = require("huddle.state")
   local agy_driver = drivers.get("agy")
   local tmp_state = vim.fn.tempname()
   vim.fn.mkdir(tmp_state, "p")
@@ -414,7 +414,7 @@ run_test("model_label omits effort, select_config avoids nil, and last selected 
     assert_true(state_mod.get_last_model("agy_test_persist") == "gemini-helium-medium", "last model should persist across cache reset")
 
     -- Session.new applies saved last model when provider_cfg.model is omitted
-    local session_mod = require("buffer-chat.session")
+    local session_mod = require("huddle.session")
     local s1 = session_mod.new("agy_test_persist", {
       name = "agy_test_persist",
       adapter = "agy",
@@ -551,7 +551,7 @@ run_test("/clear starts a new session and clears Neovim buffer transcript", func
   end
 end)
 
-run_test("BufferChatResume in non-chat buffer selects provider then session and reuses current buffer", function()
+run_test("Huddle resume in non-chat buffer selects provider then session and reuses current buffer", function()
   local target_buf = vim.api.nvim_create_buf(true, false)
   vim.api.nvim_set_current_buf(target_buf)
 
@@ -579,20 +579,20 @@ run_test("BufferChatResume in non-chat buffer selects provider then session and 
   end
 
   local ok_run, err_run = pcall(function()
-    vim.cmd("BufferChatResume")
+    vim.cmd("Huddle resume")
     assert_true(#select_prompts == 2, "expected provider select then session select, got " .. tostring(#select_prompts))
     assert_true(type(selected_provider_items) == "table" and vim.tbl_contains(selected_provider_items, "mock_codex"), "provider picker should include mock_codex")
     assert_true(select_prompts[1]:lower():find("provider", 1, true) ~= nil, "first prompt should select provider")
     assert_true(select_prompts[2]:lower():find("session", 1, true) ~= nil, "second prompt should select session")
 
-    assert_true(vim.api.nvim_get_current_buf() == target_buf, "BufferChatResume should reuse current buffer without opening a new one")
-    local v = require("buffer-chat.view").get(target_buf)
-    assert_true(v ~= nil, "target buffer should now host the resumed buffer-chat view")
+    assert_true(vim.api.nvim_get_current_buf() == target_buf, "Huddle resume should reuse current buffer without opening a new one")
+    local v = require("huddle.view").get(target_buf)
+    assert_true(v ~= nil, "target buffer should now host the resumed huddle view")
     wait_for(function()
       return v.session.state == "idle"
         and v.session.session_id == "codex-saved-1"
         and buf_text(target_buf):find("Old answer", 1, true) ~= nil
-    end, 5000, "non-chat BufferChatResume replay ready")
+    end, 5000, "non-chat Huddle resume replay ready")
   end)
 
   vim.ui.select = orig_select
@@ -631,13 +631,13 @@ run_test("render highlights shell commands and file paths accurately", function(
         id = "b3",
         kind = "tool_call",
         tool_call_id = "tc3",
-        title = "read_file lua/buffer-chat/render.lua:L1-L20",
+        title = "read_file lua/huddle/render.lua:L1-L20",
         tool_kind = "read",
         status = "completed",
         expanded = true,
         locations = {
-          { path = "lua/buffer-chat/render.lua", line = 1 },
-          { path = "lua/buffer-chat/view.lua" },
+          { path = "lua/huddle/render.lua", line = 1 },
+          { path = "lua/huddle/view.lua" },
         },
       },
       {
@@ -660,15 +660,15 @@ run_test("render highlights shell commands and file paths accurately", function(
     end
   end
 
-  assert_true(found["BufferChatShell:git status -sb"], "expected BufferChatShell on agy run_command")
-  assert_true(found["BufferChatShell:ls -la"], "expected BufferChatShell on codex execute command")
-  assert_true(found["BufferChatPath:lua/buffer-chat/render.lua:L1-L20"], "expected BufferChatPath on read_file title")
-  assert_true(found["BufferChatPath:lua/buffer-chat/render.lua:1"], "expected BufferChatPath on first files: location")
-  assert_true(found["BufferChatPath:lua/buffer-chat/view.lua"], "expected BufferChatPath on second files: location")
-  assert_true(found["BufferChatShell:pytest -q"], "expected BufferChatShell on permission command title")
+  assert_true(found["HuddleShell:git status -sb"], "expected HuddleShell on agy run_command")
+  assert_true(found["HuddleShell:ls -la"], "expected HuddleShell on codex execute command")
+  assert_true(found["HuddlePath:lua/huddle/render.lua:L1-L20"], "expected HuddlePath on read_file title")
+  assert_true(found["HuddlePath:lua/huddle/render.lua:1"], "expected HuddlePath on first files: location")
+  assert_true(found["HuddlePath:lua/huddle/view.lua"], "expected HuddlePath on second files: location")
+  assert_true(found["HuddleShell:pytest -q"], "expected HuddleShell on permission command title")
 end)
 
-run_test("BufferChatResume does not hijack nofile/plugin buffers like snacks_dashboard", function()
+run_test("Huddle resume does not hijack nofile/plugin buffers like snacks_dashboard", function()
   local dash_buf = vim.api.nvim_create_buf(false, true)
   vim.bo[dash_buf].buftype = "nofile"
   vim.bo[dash_buf].filetype = "snacks_dashboard"
@@ -985,7 +985,7 @@ run_test("thinking persists across turn phases and animates thought and tool cal
   assert_true(tm0[#tm0].opts.virt_text[2][1] ~= tm2[#tm2].opts.virt_text[2][1], "tool activity bar should animate")
 
   -- 6. Session transitions streaming -> thinking on subsequent thought_delta and completed tool_call
-  local session_mod = require("buffer-chat.session")
+  local session_mod = require("huddle.session")
   local sess = session_mod.new("mock_codex", {
     adapter = "codex",
     cmd = { "python3", mock_cli, "codex" },
@@ -1011,8 +1011,8 @@ run_test("thinking persists across turn phases and animates thought and tool cal
   wait_for(function()
     return v.session.state == "idle"
   end, 5000, "codex ready for anim test")
-  local anim_ns = vim.api.nvim_get_namespaces()["buffer_chat_anim"]
-  assert_true(anim_ns ~= nil, "buffer_chat_anim namespace should exist")
+  local anim_ns = vim.api.nvim_get_namespaces()["huddle_anim"]
+  assert_true(anim_ns ~= nil, "huddle_anim namespace should exist")
   v.session._turn_active = true
   v.session:_set_state("thinking")
   v.session.blocks[#v.session.blocks + 1] = { id = "u_anim", kind = "user", text = "hi" }
@@ -1067,14 +1067,19 @@ run_test("quotes collect in the prompt, and hidden chats announce the end of a t
     assert_true(vim.api.nvim_get_mode().mode == "n", "visual mode should end")
     vim.fn.search("^OUT", "w")
     answer = ""
-    vim.cmd("BufferChatQuote")
+    vim.api.nvim_feedkeys(vim.keycode("V<localleader>q"), "xt", false)
     assert_true(v:get_prompt_text():sub(-#"why?\n\nAbout Edit a.txt:\n> OUT") == "why?\n\nAbout Edit a.txt:\n> OUT", vim.inspect(v:get_prompt_text()))
+    vim.api.nvim_feedkeys(vim.keycode("<localleader>o"), "xt", false)
+    local full = vim.api.nvim_get_current_buf()
+    assert_true(full ~= v.buf and buf_text(full):find("OUT", 1, true) ~= nil, "full tool output opens")
+    vim.api.nvim_feedkeys("q", "xt", false)
+    assert_true(vim.api.nvim_get_current_buf() == v.buf, "q closes the tool output")
     local before = v:get_prompt_text()
     answer = nil
-    vim.cmd("BufferChatQuote")
+    vim.api.nvim_feedkeys(vim.keycode("V<localleader>q"), "xt", false)
     v:focus_prompt(false)
     answer = "x"
-    vim.cmd("BufferChatQuote")
+    vim.api.nvim_feedkeys(vim.keycode("V<localleader>q"), "xt", false)
     assert_true(v:get_prompt_text() == before, "dismissing, or quoting the prompt, adds nothing")
 
     vim.wait(50)
@@ -1088,7 +1093,7 @@ run_test("quotes collect in the prompt, and hidden chats announce the end of a t
     finish(nil, { stop_reason = "end_turn" })
     vim.wait(50)
     assert_true(#notes == 1 and notes[1]:find("finished", 1, true) ~= nil, vim.inspect(notes))
-    vim.cmd("BufferChatNext")
+    vim.cmd("Huddle next")
     assert_true(vim.api.nvim_get_current_buf() == v.buf and not v._unseen, "should open the finished chat")
   end)
   vim.ui.input, vim.notify = orig_input, orig_notify

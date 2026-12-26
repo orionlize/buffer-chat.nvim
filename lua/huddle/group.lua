@@ -1,7 +1,7 @@
-local config = require("buffer-chat.config")
-local providers = require("buffer-chat.providers")
-local session_mod = require("buffer-chat.session")
-local util = require("buffer-chat.util")
+local config = require("huddle.config")
+local providers = require("huddle.providers")
+local session_mod = require("huddle.session")
+local util = require("huddle.util")
 
 local M = {}
 
@@ -29,14 +29,14 @@ local PEERS_HINT = [[
 The user asked every agent the same thing (also %s), to get independent answers. Do the whole task yourself, and do not wait for their answers to this message or look them up.]]
 
 ---What the `/add` lines of a message say.
----@class buffer_chat.GroupAdd
+---@class huddle.GroupAdd
 ---@field names table<string, string> provider by name: the provider itself (or "all"), or the name chosen for the agent
 ---@field bad_name? string why a chosen name cannot be used
 ---@field invalid string[] words that are no provider; "" if there is none
 ---@field twice? string provider that is there more than once
 ---@field rest string the message without `/add` and the names
 
----@class buffer_chat.GroupMessage
+---@class huddle.GroupMessage
 ---@field from string "user" or the name of a topic, such as "claude#01"
 ---@field text string
 ---@field id? integer number of an answer, which the user refers to as `#r<id>`
@@ -59,23 +59,23 @@ The user asked every agent the same thing (also %s), to get independent answers.
 ---@field reset? string[] topics that start a new session because of a recalled message; the message is only this
 
 ---One message to one agent. It has one entry in the transcript, which is updated until the task is over.
----@class buffer_chat.GroupTask
+---@class huddle.GroupTask
 ---@field id string id of its status line
 ---@field name string topic it belongs to, such as "claude#01"
 ---@field provider? string nil only for answers saved without it
 ---@field session_id? string CLI session of an answer loaded from the log
 ---@field log_url? string name of the buffer that session is opened in
 ---@field reply_id? integer id of its answer
----@field refs? buffer_chat.GroupMessage[] answers the user refers to
+---@field refs? huddle.GroupMessage[] answers the user refers to
 ---@field mention? string how the message names the agent: a provider or a topic
 ---@field after? string[] names in the `after:` of the mention
 ---@field after_at? table<string, integer> by name in `after`: how many messages there were when the user wrote it
 ---@field peers? string[] topics that got the same message through the same `@all`; set only for these tasks
----@field msg? buffer_chat.GroupMessage message of the user; nil for answers loaded from the log
+---@field msg? huddle.GroupMessage message of the user; nil for answers loaded from the log
 ---@field state "queued"|"running"|"over"
----@field deps buffer_chat.GroupTask[] tasks that have to be done before this one starts
----@field waitable? table<string, buffer_chat.GroupTask[]> tasks the agent was told it can wait for
----@field member? buffer_chat.Session
+---@field deps huddle.GroupTask[] tasks that have to be done before this one starts
+---@field waitable? table<string, huddle.GroupTask[]> tasks the agent was told it can wait for
+---@field member? huddle.Session
 ---@field first? integer index of the task's first block in the member session
 ---@field first_id? string id of that block
 ---@field sent? boolean the prompt was handed to the CLI
@@ -87,24 +87,24 @@ The user asked every agent the same thing (also %s), to get independent answers.
 ---@field took? string how long it worked, shown in the title when it is done
 ---@field ended_at? integer time of the answer
 ---@field output? string final output
----@field result? buffer_chat.GroupMessage the output as posted to the group
----@field files? buffer_chat.ChangedFile[]
----@field on_over? fun(task: buffer_chat.GroupTask) called once when the task is over, also if the channel is closed
----@field given? buffer_chat.GroupMessage[] messages whose text is in the prompt
+---@field result? huddle.GroupMessage the output as posted to the group
+---@field files? huddle.ChangedFile[]
+---@field on_over? fun(task: huddle.GroupTask) called once when the task is over, also if the channel is closed
+---@field given? huddle.GroupMessage[] messages whose text is in the prompt
 ---@field recalled? boolean the user withdrew the message while the agent was working on it; its output is not posted
----@field resumed_by? buffer_chat.GroupTask set for a cancelled task once its topic gets a new message
+---@field resumed_by? huddle.GroupTask set for a cancelled task once its topic gets a new message
 
 ---Behaves like a Session towards the view. Every `/add` of a provider opens a topic, `name#01`, `name#02`, ...,
 ---with a Session of its own. Mentioning the topic continues it, also after a restart.
----@class buffer_chat.Group
+---@class huddle.Group
 ---@field cwd string
 ---@field channel string
----@field blocks buffer_chat.Block[]
----@field pending_permissions buffer_chat.Block[]
----@field members table<string, buffer_chat.Session> by topic
+---@field blocks huddle.Block[]
+---@field pending_permissions huddle.Block[]
+---@field members table<string, huddle.Session> by topic
 ---@field topics table<string, { provider: string, title: string, order: integer }> all topics of the chat, by name
----@field turn_of table<string, buffer_chat.GroupTask> task that each agent block belongs to
----@field messages buffer_chat.GroupMessage[]
+---@field turn_of table<string, huddle.GroupTask> task that each agent block belongs to
+---@field messages huddle.GroupMessage[]
 local Group = {}
 Group.__index = Group
 M._Group = Group
@@ -130,7 +130,7 @@ end
 ---@param channel? string
 ---@return string
 function M.log_path(cwd, channel)
-  local base = string.format("%s/buffer-chat/groups/%s", vim.fn.stdpath("state"), vim.fn.sha256(cwd):sub(1, 16))
+  local base = string.format("%s/groups/%s", util.state_dir(), vim.fn.sha256(cwd):sub(1, 16))
   if not channel or channel == M.MAIN then
     return base .. ".jsonl"
   end
@@ -157,7 +157,7 @@ end
 
 ---@param cwd string
 ---@param channel? string
----@return buffer_chat.GroupMessage[], table<buffer_chat.GroupMessage, string> lines
+---@return huddle.GroupMessage[], table<huddle.GroupMessage, string> lines
 local function load_log(cwd, channel)
   local path = M.log_path(cwd, channel)
   if vim.fn.filereadable(path) ~= 1 then
@@ -254,7 +254,7 @@ end
 
 ---@param cwd string
 ---@param channel? string
----@return buffer_chat.GroupMessage[], table<buffer_chat.GroupMessage, string> lines
+---@return huddle.GroupMessage[], table<huddle.GroupMessage, string> lines
 local function load_messages(cwd, channel)
   local messages, saved = load_log(cwd, channel)
   local last_id = 0
@@ -385,7 +385,7 @@ function M.parse_after_list(text, names)
 end
 
 ---@param mention string as returned by parse_mentions
----@param add? buffer_chat.GroupAdd what the same message adds
+---@param add? huddle.GroupAdd what the same message adds
 ---@return string provider, string? topic nil if the mention is only a provider
 function Group:_split_mention(mention, add)
   if not vim.tbl_contains(config.provider_names(), mention) then
@@ -519,7 +519,7 @@ end
 ---@param text string
 ---@param topics? string[] topics of the chat: `@all` stands for them, and names that the user chose are found only if they are here
 ---@param all_providers? boolean `@all` stands for the providers instead, as it does without topics
----@return string[] names, table<string, string[]> after, string? last the last mention, boolean again whether `last` was mentioned before too, string[] invalid unknown names in `after:` lists, table<string, boolean> broadcast names that come from `all`, buffer_chat.GroupAdd? add nil if there is no `/add`
+---@return string[] names, table<string, string[]> after, string? last the last mention, boolean again whether `last` was mentioned before too, string[] invalid unknown names in `after:` lists, table<string, boolean> broadcast names that come from `all`, huddle.GroupAdd? add nil if there is no `/add`
 function M.parse_mentions(text, topics, all_providers)
   local provider_names = M.names_by_length()
   local out, after, for_all, invalid = {}, {}, {}, {}
@@ -618,7 +618,7 @@ end
 
 local COMMANDS = { add = true, bots = true, cancel = true, channel = true, clear = true, handoff = true, recall = true, remove = true }
 
----@class buffer_chat.Token
+---@class huddle.Token
 ---@field line integer index of the line
 ---@field col_start integer 0-based
 ---@field col_end integer exclusive
@@ -627,7 +627,7 @@ local COMMANDS = { add = true, bots = true, cancel = true, channel = true, clear
 
 ---@param lines string[]
 ---@param topics string[]
----@return buffer_chat.Token[]
+---@return huddle.Token[]
 local function find_tokens(lines, topics)
   local out = {}
   local function add(line, from, to, kind, name)
@@ -701,7 +701,7 @@ local token_cache, token_cache_size = {}, 0
 ---display, see parse_mentions().
 ---@param lines string[]
 ---@param topics string[]
----@return buffer_chat.Token[]
+---@return huddle.Token[]
 function M.tokens(lines, topics)
   local key = table.concat(topics, " ") .. "\n" .. table.concat(config.provider_names(), " ") .. "\n" .. table.concat(lines, "\n")
   if not token_cache[key] then
@@ -714,18 +714,18 @@ function M.tokens(lines, topics)
   return token_cache[key]
 end
 
----@class buffer_chat.GroupOpts
+---@class huddle.GroupOpts
 ---@field cwd string
 ---@field channel? string
----@field other_channels? fun(): buffer_chat.Group[] open channels of the same directory
+---@field other_channels? fun(): huddle.Group[] open channels of the same directory
 ---@field on_change? fun(reason: string)
----@field on_permission? fun(block: buffer_chat.Block)
----@field on_member? fun(member: buffer_chat.Session, old?: buffer_chat.Session) a session was created; may set its log_url. `old` is the stopped one that it continues
----@field on_member_change? fun(member: buffer_chat.Session, reason: string)
+---@field on_permission? fun(block: huddle.Block)
+---@field on_member? fun(member: huddle.Session, old?: huddle.Session) a session was created; may set its log_url. `old` is the stopped one that it continues
+---@field on_member_change? fun(member: huddle.Session, reason: string)
 ---@field saved_log_url? fun(name: string, session_id: string): string buffer name for a session of an earlier run
 
----@param opts buffer_chat.GroupOpts
----@return buffer_chat.Group
+---@param opts huddle.GroupOpts
+---@return huddle.Group
 function M.new(opts)
   local channel = opts.channel or M.MAIN
   local dir = vim.fn.fnamemodify(opts.cwd, ":t")
@@ -873,7 +873,7 @@ function Group:_reset_session(name)
 end
 
 ---Work out what the session of a saved answer has read. It may be a bit more than it really has.
----@param answer buffer_chat.GroupMessage
+---@param answer huddle.GroupMessage
 ---@param index integer its number
 function Group:_restore_got(answer, index)
   local name = answer.from
@@ -942,7 +942,7 @@ function Group:keep_topics(roster)
 end
 
 ---@param id integer
----@return buffer_chat.GroupMessage?
+---@return huddle.GroupMessage?
 function Group:_answer(id)
   for i = #self.messages, 1, -1 do
     if self.messages[i].id == id then
@@ -959,7 +959,7 @@ function Group:_next_block_id()
 end
 
 ---Add a saved message, or a new one of the user, to the transcript.
----@param msg buffer_chat.GroupMessage
+---@param msg huddle.GroupMessage
 function Group:_show_message(msg)
   if msg.reset then
     self._items[#self._items + 1] = {
@@ -1012,7 +1012,7 @@ function Group:_show_message(msg)
   }
 end
 
----@param msg buffer_chat.GroupMessage
+---@param msg huddle.GroupMessage
 ---@return string
 local function encode_message(msg)
   return vim.json.encode({
@@ -1049,7 +1049,7 @@ function Group:_save(write)
   end
 end
 
----@param msg buffer_chat.GroupMessage
+---@param msg huddle.GroupMessage
 function Group:_record(msg)
   msg.time = os.time()
   if msg.from == "user" then
@@ -1083,7 +1083,7 @@ function Group:_retry_recalls()
 end
 
 ---Replace the line of an edited or recalled message in the log.
----@param msg buffer_chat.GroupMessage
+---@param msg huddle.GroupMessage
 function Group:_record_edit(msg)
   self:_save(function(path)
     local saved = self._saved[msg]
@@ -1187,7 +1187,7 @@ local function short_elapsed(started_ns)
   return secs < 60 and string.format("%.1fs", secs) or elapsed(started_ns)
 end
 
----@param tasks buffer_chat.GroupTask[]
+---@param tasks huddle.GroupTask[]
 ---@return string
 local function task_names(tasks)
   local names = {}
@@ -1199,8 +1199,8 @@ local function task_names(tasks)
   return table.concat(names, ", ")
 end
 
----@param task buffer_chat.GroupTask
----@return buffer_chat.GroupTask[]
+---@param task huddle.GroupTask
+---@return huddle.GroupTask[]
 local function open_deps(task)
   return vim.tbl_filter(function(dep)
     return dep.state ~= "over"
@@ -1208,8 +1208,8 @@ local function open_deps(task)
 end
 
 ---The cancelled tasks a queued task waits for. It is blocked until their topics get a new message.
----@param task buffer_chat.GroupTask
----@return buffer_chat.GroupTask[]
+---@param task huddle.GroupTask
+---@return huddle.GroupTask[]
 local function cancelled_deps(task)
   return vim.tbl_filter(function(dep)
     return dep.state == "over" and dep.outcome == "cancelled"
@@ -1217,21 +1217,21 @@ local function cancelled_deps(task)
 end
 
 ---Whether the user is editing the message of a task that has not started. It does not start meanwhile.
----@param task buffer_chat.GroupTask
+---@param task huddle.GroupTask
 ---@return boolean
 local function is_held(task)
   return task.state == "queued" and task.msg ~= nil and task.msg.editing == true
 end
 
 ---Whether a task cannot start before the user does something: it is blocked or on hold, or waits for such a task.
----@param task buffer_chat.GroupTask
+---@param task huddle.GroupTask
 ---@return boolean
 local function is_stuck(task)
   return task.state == "queued" and (is_held(task) or #cancelled_deps(task) > 0 or vim.iter(open_deps(task)):any(is_stuck))
 end
 
 ---What a running agent is doing, in one line.
----@param task buffer_chat.GroupTask
+---@param task huddle.GroupTask
 ---@return string
 local function progress(task)
   local member = task.member
@@ -1279,8 +1279,8 @@ local function progress(task)
   return table.concat(parts, " · ")
 end
 
----@param task buffer_chat.GroupTask
----@return buffer_chat.Block
+---@param task huddle.GroupTask
+---@return huddle.Block
 local function status_block(task)
   local blk = { id = task.id, kind = "status", link = task.log_url or (task.member and task.member.log_url) }
   blk.status = task.state == "over" and task.outcome or task.state
@@ -1357,7 +1357,7 @@ local STATUS_ONLY = {
 ---Whether a change of a member session makes no difference in the channel. Agents write many tokens while their
 ---status line stays the same, and drawing a long channel again for each of them is slow.
 ---@param name string
----@param member buffer_chat.Session
+---@param member huddle.Session
 ---@param reason string
 ---@return boolean
 function Group:_is_unseen(name, member, reason)
@@ -1387,7 +1387,7 @@ end
 
 ---@param name string topic
 ---@param provider string
----@return buffer_chat.Session?, string?
+---@return huddle.Session?, string?
 function Group:_new_member(name, provider)
   local resolved, err = providers.resolve(provider, config.options.providers[provider])
   if not resolved then
@@ -1459,9 +1459,9 @@ function Group:_new_member(name, provider)
 end
 
 ---Whether a task directly or indirectly waits for another one.
----@param task buffer_chat.GroupTask
----@param other buffer_chat.GroupTask
----@param seen? table<buffer_chat.GroupTask, boolean>
+---@param task huddle.GroupTask
+---@param other huddle.GroupTask
+---@param seen? table<huddle.GroupTask, boolean>
 ---@return boolean
 local function waits_for(task, other, seen)
   seen = seen or {}
@@ -1479,7 +1479,7 @@ local function waits_for(task, other, seen)
   return false
 end
 
----@param task buffer_chat.GroupTask
+---@param task huddle.GroupTask
 local function notify_over(task)
   local on_over = task.on_over
   task.on_over = nil
@@ -1490,7 +1490,7 @@ local function notify_over(task)
   end
 end
 
----@param task buffer_chat.GroupTask
+---@param task huddle.GroupTask
 ---@param outcome string
 ---@param detail string
 function Group:_finish(task, outcome, detail)
@@ -1538,7 +1538,7 @@ function Group:_pump()
   end
 end
 
----@param task buffer_chat.GroupTask
+---@param task huddle.GroupTask
 function Group:_start(task)
   local name = task.name
   local member = self.members[name]
@@ -1609,7 +1609,7 @@ function Group:_send(name)
 end
 
 ---The text an agent wrote after its last step, or nil if it ended with a tool call.
----@param task buffer_chat.GroupTask
+---@param task huddle.GroupTask
 ---@return string?
 local function final_output(task)
   local parts = {}
@@ -1630,9 +1630,9 @@ local function final_output(task)
 end
 
 ---The tasks an agent asked to wait for, or nil if it did not ask or cannot wait for them.
----@param task buffer_chat.GroupTask
+---@param task huddle.GroupTask
 ---@param output? string
----@return buffer_chat.GroupTask[]?
+---@return huddle.GroupTask[]?
 local function requested_deps(task, output)
   local last = output and output:match("([^\n]*)$") or ""
   local wanted = last:match("^[%s`*]*WAIT_FOR:%s*(.-)[%s`*]*$")
@@ -1657,7 +1657,7 @@ end
 
 ---Whether the CLI ended before the agent did anything, because it could not resume the session. `claude` takes
 ---the prompt before it finds out.
----@param task buffer_chat.GroupTask
+---@param task huddle.GroupTask
 ---@return boolean
 local function resume_failed(task)
   local member = task.member
@@ -1674,8 +1674,8 @@ local function resume_failed(task)
   return true
 end
 
----@param task buffer_chat.GroupTask
----@return buffer_chat.ChangedFile[]?
+---@param task huddle.GroupTask
+---@return huddle.ChangedFile[]?
 local function changed_files(task)
   local files, index = {}, {}
   for i = task.first, #task.member.blocks do
@@ -1689,7 +1689,7 @@ end
 
 ---Once a member is done with its turn, post the output and start what was waiting for it.
 ---@param name string
----@param member buffer_chat.Session
+---@param member huddle.Session
 function Group:_settle(name, member)
   local task = self._running[name]
   if self._closed or not task or task.member ~= member or member:is_busy() then
@@ -1795,7 +1795,7 @@ function Group:_settle(name, member)
   self:_emit(outcome == "stopped" and "state" or "turn_end")
 end
 
----@param msg buffer_chat.GroupMessage
+---@param msg huddle.GroupMessage
 ---@param name string reader
 ---@param mark? "needs_reply"|"referenced"
 ---@return string
@@ -1823,7 +1823,7 @@ local function format_message(msg, name, mark)
 end
 
 ---What the other agents are doing, for an agent that is about to start. Sets the tasks it can wait for.
----@param task buffer_chat.GroupTask
+---@param task huddle.GroupTask
 ---@return string?
 function Group:_describe_others(task)
   local lines, names = {}, {}
@@ -1868,7 +1868,7 @@ function Group:_describe_others(task)
   return text
 end
 
----@param task buffer_chat.GroupTask
+---@param task huddle.GroupTask
 ---@return string
 function Group:_build_prompt(task)
   local name = task.name
@@ -1946,8 +1946,8 @@ end
 
 ---Post a message that mentions one agent, and get told when its task is over.
 ---@param text string
----@param on_over fun(task: buffer_chat.GroupTask)
----@return buffer_chat.GroupTask?, string?
+---@param on_over fun(task: huddle.GroupTask)
+---@return huddle.GroupTask?, string?
 function Group:ask(text, on_over)
   local ok, err = self:_post(text)
   if not ok then
@@ -1967,8 +1967,8 @@ function Group:ask(text, on_over)
 end
 
 ---The tasks that a message started, in the order they are shown.
----@param msg buffer_chat.GroupMessage
----@return buffer_chat.GroupTask[]
+---@param msg huddle.GroupMessage
+---@return huddle.GroupTask[]
 function Group:_tasks_of(msg)
   local out = {}
   for _, item in ipairs(self._items) do
@@ -1980,7 +1980,7 @@ function Group:_tasks_of(msg)
 end
 
 ---Whether a message has a task that is queued, waiting, or blocked.
----@param msg buffer_chat.GroupMessage
+---@param msg huddle.GroupMessage
 ---@return boolean
 function Group:is_editable(msg)
   return vim.iter(self._tasks):any(function(task)
@@ -1988,7 +1988,7 @@ function Group:is_editable(msg)
   end)
 end
 
----@return buffer_chat.GroupMessage[]
+---@return huddle.GroupMessage[]
 function Group:editable_messages()
   return vim.tbl_filter(function(msg)
     return self:is_editable(msg)
@@ -1997,7 +1997,7 @@ end
 
 ---The message of the user that a block shows, or that the task of the block is for.
 ---@param block_id string
----@return buffer_chat.GroupMessage?
+---@return huddle.GroupMessage?
 function Group:message_of(block_id)
   if self.turn_of[block_id] then
     return self.turn_of[block_id].msg
@@ -2011,7 +2011,7 @@ function Group:message_of(block_id)
 end
 
 ---Keep the queued tasks of a message from starting until edit_message() succeeds or end_edit() is called.
----@param msg buffer_chat.GroupMessage
+---@param msg huddle.GroupMessage
 ---@return boolean ok false if it has none
 function Group:begin_edit(msg)
   if not self:is_editable(msg) then
@@ -2023,7 +2023,7 @@ function Group:begin_edit(msg)
 end
 
 ---Leave a message as it is.
----@param msg buffer_chat.GroupMessage
+---@param msg huddle.GroupMessage
 function Group:end_edit(msg)
   msg.editing = nil
   self:_pump()
@@ -2031,7 +2031,7 @@ function Group:end_edit(msg)
 end
 
 ---Change a message for its agents that have not started. If it is refused, nothing changes.
----@param msg buffer_chat.GroupMessage
+---@param msg huddle.GroupMessage
 ---@param text string
 ---@return boolean, string?
 function Group:edit_message(msg, text)
@@ -2094,7 +2094,7 @@ end
 
 ---Open topics that have nothing to do yet. Their CLIs start with the first task.
 ---@param names string[] providers, or names that the user chose
----@param add buffer_chat.GroupAdd
+---@param add huddle.GroupAdd
 ---@return boolean, string?
 function Group:_open_topics(names, add)
   local chosen, shown = {}, {}
@@ -2132,8 +2132,8 @@ end
 ---Post a new message, or the new text of one that was sent before. Then a mention that was there before keeps its
 ---task, a new one adds a task, and tasks that are no longer mentioned are cancelled.
 ---@param text string
----@param edited? buffer_chat.GroupMessage
----@param before? table<buffer_chat.GroupTask, table> tasks of the edited message, with their fields before the edit
+---@param edited? huddle.GroupMessage
+---@param before? table<huddle.GroupTask, table> tasks of the edited message, with their fields before the edit
 ---@return boolean, string?
 function Group:_post(text, edited, before)
   before = before or {}
@@ -2164,7 +2164,7 @@ function Group:_post(text, edited, before)
     return true
   end, names)
   if #names == 0 and #missing > 0 then
-    return false, "none of the providers can be started: " .. table.concat(missing, ", ") .. " (see :checkhealth buffer-chat)"
+    return false, "none of the providers can be started: " .. table.concat(missing, ", ") .. " (see :checkhealth huddle)"
   end
   if #names == 0 and is_everyone(last_mention) then
     return false, "there is no agent in this channel yet; use /add all to ask every provider"
@@ -2463,7 +2463,7 @@ end
 Group.steer = Group.send_prompt
 
 ---The mention that continues the topic of a session.
----@param member buffer_chat.Session
+---@param member huddle.Session
 ---@return string
 function Group:mention_of(member)
   return "@" .. member.group_name
@@ -2621,7 +2621,7 @@ function Group:_drop_queued(outcome, detail, topic)
   end
 end
 
----@param task buffer_chat.GroupTask a running one
+---@param task huddle.GroupTask a running one
 local function cancel_running(task)
   if task.member:is_busy() then
     task.member:cancel()
@@ -2632,7 +2632,7 @@ local function cancel_running(task)
 end
 
 ---Cancel one task. Tasks waiting for it are blocked until its topic gets a new message.
----@param task buffer_chat.GroupTask
+---@param task huddle.GroupTask
 ---@return boolean cancelled false if the task is over
 function Group:cancel_task(task)
   if task.state == "over" then
@@ -2649,7 +2649,7 @@ function Group:cancel_task(task)
 end
 
 ---Topics with unfinished tasks, and the task of each that `/cancel` cancels: the running one, or else the next.
----@return { name: string, provider: string, status: string, text: string, task: buffer_chat.GroupTask }[]
+---@return { name: string, provider: string, status: string, text: string, task: huddle.GroupTask }[]
 function Group:cancellable()
   local out, seen = {}, {}
   for _, first in ipairs(self._tasks) do
@@ -2780,7 +2780,7 @@ end
 
 ---The message of the user or the answer that a block shows, if it can be recalled.
 ---@param block_id string
----@return buffer_chat.GroupMessage?
+---@return huddle.GroupMessage?
 function Group:recallable_at(block_id)
   local task = self.turn_of[block_id]
   local msg = task and task.reply_id and self:_answer(task.reply_id) or nil
@@ -2792,7 +2792,7 @@ function Group:recallable_at(block_id)
   return msg and not msg.recalled and msg or nil
 end
 
----@return { msg: buffer_chat.GroupMessage, label: string }[] what `/recall` offers, newest first
+---@return { msg: huddle.GroupMessage, label: string }[] what `/recall` offers, newest first
 function Group:recallable()
   local out = {}
   for i = #self.messages, 1, -1 do
@@ -2827,7 +2827,7 @@ function Group:recall_named(text)
 end
 
 ---Keep the lines of messages that are about to be recalled.
----@param list buffer_chat.GroupMessage[]
+---@param list huddle.GroupMessage[]
 ---@return boolean, string? err
 function Group:_keep_recalled(list)
   local dir = M.log_path(self.cwd):gsub("%.jsonl$", "") .. "/archive"
@@ -2845,7 +2845,7 @@ end
 
 ---Withdraw messages of the user, together with the answers to them, or single answers. Their text is taken out of the
 ---transcript and the log, and agents that have read it continue in a new session. Tasks of the messages are cancelled.
----@param list buffer_chat.GroupMessage[]
+---@param list huddle.GroupMessage[]
 ---@return boolean, string?
 function Group:recall(list)
   local gone, all = {}, {}
@@ -2993,14 +2993,14 @@ end
 
 function Group:start() end
 
----@param block buffer_chat.Block
----@return buffer_chat.Session?
+---@param block huddle.Block
+---@return huddle.Session?
 function Group:_owner(block)
   local turn = block and self.turn_of[block.id]
   return turn and turn.member
 end
 
----@param block buffer_chat.Block
+---@param block huddle.Block
 ---@param option? table
 function Group:resolve_permission(block, option)
   local member = self:_owner(block)
@@ -3009,7 +3009,7 @@ function Group:resolve_permission(block, option)
   end
 end
 
----@param block buffer_chat.Block
+---@param block huddle.Block
 ---@param reason string
 function Group:reject_permission(block, reason)
   local member = self:_owner(block)
@@ -3036,12 +3036,12 @@ function Group:is_started()
   return not self._closed
 end
 
----@class buffer_chat.ChannelInfo
+---@class huddle.ChannelInfo
 ---@field agents { name: string, provider: string, status: "running"|"permission"|"waiting"|"blocked"|"idle"|"stopped" }[] oldest first
 ---@field running integer
 ---@field others integer number of other open channels
 
----@return buffer_chat.ChannelInfo what the winbar shows
+---@return huddle.ChannelInfo what the winbar shows
 function Group:channel_info()
   local queued = {}
   for _, task in ipairs(self._tasks) do

@@ -1,5 +1,5 @@
 local t = require("helpers")
-local bc = require("buffer-chat")
+local bc = require("huddle")
 
 local root = t.root
 local assert_true = t.assert_true
@@ -8,7 +8,7 @@ local buf_text = t.buf_text
 local run_test = t.run_test
 
 run_test("completion trigger parsing handles /, @, $, CJK offsets, and negatives", function()
-  local completion = require("buffer-chat.completion")
+  local completion = require("huddle.completion")
 
   local t1 = completion.parse_trigger("/", 1, "claude")
   assert_true(t1 and t1.kind == "command" and t1.trigger == "/" and t1.query == "" and t1.start_col0 == 0, "bare slash trigger")
@@ -49,7 +49,7 @@ run_test("completion trigger parsing handles /, @, $, CJK offsets, and negatives
 end)
 
 run_test("completion discovers frontmatter, skills, commands, and respects precedence", function()
-  local completion = require("buffer-chat.completion")
+  local completion = require("huddle.completion")
   local tmp = vim.fn.tempname()
   local orig_home = vim.env.HOME
   local fake_home = tmp .. "/home"
@@ -123,8 +123,8 @@ run_test("completion discovers frontmatter, skills, commands, and respects prece
 end)
 
 run_test("codex skills/list, skills/changed, structured $skill turn/start, and blink source", function()
-  local blink_src = require("buffer-chat.completion.blink")
-  local completion = require("buffer-chat.completion")
+  local blink_src = require("huddle.completion.blink")
+  local completion = require("huddle.completion")
 
   -- Mock blink.cmp registration
   local registered = { provider = nil, ft = nil }
@@ -140,15 +140,15 @@ run_test("codex skills/list, skills/changed, structured $skill turn/start, and b
   local reg_ok = blink_src.register()
   package.loaded["blink.cmp"] = orig_blink
   assert_true(reg_ok, "blink source registration should succeed when blink.cmp is loaded")
-  assert_true(registered.provider and registered.provider.id == "buffer_chat" and registered.provider.cfg.min_keyword_length == 0, "provider config mismatch")
-  assert_true(registered.ft and registered.ft.ft == "markdown" and registered.ft.id == "buffer_chat", "filetype registration mismatch")
+  assert_true(registered.provider and registered.provider.id == "huddle" and registered.provider.cfg.min_keyword_length == 0, "provider config mismatch")
+  assert_true(registered.ft and registered.ft.ft == "markdown" and registered.ft.id == "huddle", "filetype registration mismatch")
 
   -- Regular markdown buffer must stay disabled
   local md_buf = vim.api.nvim_create_buf(true, true)
   vim.bo[md_buf].filetype = "markdown"
   vim.api.nvim_set_current_buf(md_buf)
   local src = blink_src.new()
-  assert_true(src:enabled() == false, "blink source must be disabled outside buffer-chat")
+  assert_true(src:enabled() == false, "blink source must be disabled outside huddle")
   assert_true(vim.deep_equal(src:get_trigger_characters(), { "/", "@", "$" }), "unexpected trigger characters")
 
   -- Open codex session
@@ -265,7 +265,7 @@ run_test("codex skills/list, skills/changed, structured $skill turn/start, and b
 end)
 
 run_test("claude dynamic commands and skills merge without losing metadata", function()
-  local completion = require("buffer-chat.completion")
+  local completion = require("huddle.completion")
   local v = bc.open({ provider = "mock_claude", cwd = root })
   wait_for(function()
     return v.session.state == "idle" and #v.session.commands >= 2
@@ -289,7 +289,7 @@ run_test("claude dynamic commands and skills merge without losing metadata", fun
   assert_true(map["extra-cmd"] ~= nil, "missing system.init slash command")
   assert_true(map["my-skill"] and map["my-skill"].is_skill == true, "missing system.init skill")
 
-  local blink_src = require("buffer-chat.completion.blink")
+  local blink_src = require("huddle.completion.blink")
   local src = blink_src.new()
   v:focus_prompt(false)
   local row = vim.api.nvim_win_get_cursor(0)[1]
@@ -313,8 +313,8 @@ run_test("claude dynamic commands and skills merge without losing metadata", fun
   vim.api.nvim_buf_delete(v.buf, { force = true })
 end)
 
-run_test("builtin CLI commands are completed and /model /effort trigger BufferChatConfig list", function()
-  local completion = require("buffer-chat.completion")
+run_test("builtin CLI commands are completed and /model /effort open the option picker", function()
+  local completion = require("huddle.completion")
 
   -- Completion includes built-in commands for agy, claude, codex without overriding dynamic ones
   for _, adapter in ipairs({ "agy", "claude", "codex" }) do
@@ -337,7 +337,7 @@ run_test("builtin CLI commands are completed and /model /effort trigger BufferCh
 
   local orig_select = vim.ui.select
   local orig_stdpath = vim.fn.stdpath
-  local state_mod = require("buffer-chat.state")
+  local state_mod = require("huddle.state")
   local tmp_state = vim.fn.tempname()
   vim.fn.mkdir(tmp_state, "p")
   vim.fn.stdpath = function(what)

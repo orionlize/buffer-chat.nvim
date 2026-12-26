@@ -1,37 +1,37 @@
-local changes = require("buffer-chat.changes")
-local completion_blink = require("buffer-chat.completion.blink")
-local config = require("buffer-chat.config")
-local group_mod = require("buffer-chat.group")
-local permission = require("buffer-chat.permission")
-local providers = require("buffer-chat.providers")
-local render = require("buffer-chat.render")
-local session_mod = require("buffer-chat.session")
-local util = require("buffer-chat.util")
+local changes = require("huddle.changes")
+local completion_blink = require("huddle.completion.blink")
+local config = require("huddle.config")
+local group_mod = require("huddle.group")
+local permission = require("huddle.permission")
+local providers = require("huddle.providers")
+local render = require("huddle.render")
+local session_mod = require("huddle.session")
+local util = require("huddle.util")
 
 local M = {}
 
-local sep_ns = vim.api.nvim_create_namespace("buffer_chat_boundary")
-local hl_ns = vim.api.nvim_create_namespace("buffer_chat_highlights")
-local anim_ns = vim.api.nvim_create_namespace("buffer_chat_anim")
-local rail_ns = vim.api.nvim_create_namespace("buffer_chat_rails")
-local prompt_ns = vim.api.nvim_create_namespace("buffer_chat_prompt")
+local sep_ns = vim.api.nvim_create_namespace("huddle_boundary")
+local hl_ns = vim.api.nvim_create_namespace("huddle_highlights")
+local anim_ns = vim.api.nvim_create_namespace("huddle_anim")
+local rail_ns = vim.api.nvim_create_namespace("huddle_rails")
+local prompt_ns = vim.api.nvim_create_namespace("huddle_prompt")
 
----@type table<integer, buffer_chat.View>
+---@type table<integer, huddle.View>
 local views_by_buf = {}
 ---@type integer?
 local last_buf = nil
 local view_seq = 0
 
----@class buffer_chat.View
+---@class huddle.View
 ---@field buf integer
----@field session buffer_chat.Session|buffer_chat.Group
+---@field session huddle.Session|huddle.Group
 ---@field private _group? boolean
 ---@field private _channel? string name of the channel that this view shows
----@field private _edit? { msg: buffer_chat.GroupMessage, draft: string } channel: the sent message that is in the prompt, and what was there before
----@field private _logs table<buffer_chat.Session, buffer_chat.View> channel: views of the agents' sessions
----@field private _saved_logs table<string, { url: string, view?: buffer_chat.View, session?: buffer_chat.Session }> channel: agents' sessions of earlier runs, by session id
+---@field private _edit? { msg: huddle.GroupMessage, draft: string } channel: the sent message that is in the prompt, and what was there before
+---@field private _logs table<huddle.Session, huddle.View> channel: views of the agents' sessions
+---@field private _saved_logs table<string, { url: string, view?: huddle.View, session?: huddle.Session }> channel: agents' sessions of earlier runs, by session id
 ---@field private _goto_output? string answer to show once the resumed session is loaded
----@field private _log_of? buffer_chat.View the channel whose agent this view shows
+---@field private _log_of? huddle.View the channel whose agent this view shows
 ---@field private _provider_name string
 ---@field private _resolved table
 ---@field private _cwd? string
@@ -42,11 +42,11 @@ local view_seq = 0
 ---@field private _internal_edit integer
 ---@field private _restore_pending boolean
 ---@field private _restore_snap boolean
----@field private _ranges buffer_chat.BlockRange[]
----@field private _anim_targets buffer_chat.AnimTarget[]
----@field private _titles buffer_chat.Title[]
----@field private _title_marks table<buffer_chat.Title, integer>
----@field private _hinted? buffer_chat.Title title that shows the keys for the message at the cursor
+---@field private _ranges huddle.BlockRange[]
+---@field private _anim_targets huddle.AnimTarget[]
+---@field private _titles huddle.Title[]
+---@field private _title_marks table<huddle.Title, integer>
+---@field private _hinted? huddle.Title title that shows the keys for the message at the cursor
 ---@field private _rails table<integer, string>
 ---@field private _agent_groups table<string, string>
 ---@field private _width? integer the transcript was rendered for
@@ -64,12 +64,12 @@ local View = {}
 View.__index = View
 
 ---@param buf integer
----@return buffer_chat.View?
+---@return huddle.View?
 function M.get(buf)
   return views_by_buf[buf]
 end
 
----@return buffer_chat.View?
+---@return huddle.View?
 function M.current_or_last()
   local cur = vim.api.nvim_get_current_buf()
   if views_by_buf[cur] then
@@ -114,7 +114,7 @@ end
 
 ---@param provider_name string
 ---@param preferred_buf? integer
----@return buffer_chat.View?
+---@return huddle.View?
 function M.find_running(provider_name, preferred_buf)
   local function is_usable(view)
     return view
@@ -148,7 +148,7 @@ local function set_buf_options(buf)
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "markdown"
   vim.bo[buf].modifiable = true
-  vim.b[buf].buffer_chat = true
+  vim.b[buf].huddle = true
 end
 
 ---Set up a chat buffer without showing it.
@@ -156,7 +156,7 @@ end
 ---@param buf_name string
 ---@param fields table initial fields of the view
 ---@param warm_client? table
----@return buffer_chat.View
+---@return huddle.View
 local function attach_view(buf, buf_name, fields, warm_client)
   set_buf_options(buf)
   pcall(vim.api.nvim_buf_set_name, buf, buf_name)
@@ -195,7 +195,6 @@ local function attach_view(buf, buf_name, fields, warm_client)
   -- Initialize empty structure before switching window in
   self:_init_buffer()
   self:_setup_keymaps()
-  self:_setup_commands()
   self:_setup_autocmds()
   self:_setup_buf_guard()
   return self
@@ -221,13 +220,13 @@ end
 ---@param name string shown in the buffer name
 ---@param fields table initial fields of the view
 ---@param opts { load_session_id?: string, warm_client?: table, buf_name?: string }
----@return buffer_chat.View
+---@return huddle.View
 local function create_view(buf, name, fields, opts)
   view_seq = view_seq + 1
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     buf = vim.api.nvim_create_buf(true, true)
   end
-  local self = attach_view(buf, opts.buf_name or string.format("buffer-chat://%s/%d", name, view_seq), fields, opts.warm_client)
+  local self = attach_view(buf, opts.buf_name or string.format("huddle://%s/%d", name, view_seq), fields, opts.warm_client)
   last_buf = buf
   show_buf(buf)
 
@@ -244,7 +243,7 @@ local function create_view(buf, name, fields, opts)
 end
 
 ---@param opts? { provider?: string, cwd?: string, load_session_id?: string, buf?: integer, warm_client?: table, overrides?: table, initial_prompt?: string, buf_name?: string, goto_output?: string }
----@return buffer_chat.View?
+---@return huddle.View?
 function M.open(opts)
   opts = opts or {}
   render.setup_highlights()
@@ -301,7 +300,7 @@ end
 
 ---Open a channel of a directory, by default the main one. It keeps its messages across restarts.
 ---@param opts? { cwd?: string, channel?: string }
----@return buffer_chat.View? nil if the name of the channel is not valid
+---@return huddle.View? nil if the name of the channel is not valid
 function M.open_channel(opts)
   local channel, err = group_mod.channel_name(opts and opts.channel)
   if not channel then
@@ -410,7 +409,7 @@ function View:_send_initial_prompt()
   end
 end
 
----@param blk? buffer_chat.Block
+---@param blk? huddle.Block
 ---@return boolean
 function View:_should_auto_prompt(blk)
   if not blk or blk.perm_state ~= "pending" or blk._prompting or blk._auto_prompted then
@@ -465,7 +464,7 @@ function View:_notify_turn_end()
   local title = self.session.title and (" (" .. self.session.title .. ")") or ""
   local what = outcome == "failed" and " failed" or " finished"
   util.notify(
-    (self.session.last_speaker or self.session.provider_name) .. title .. what .. ", :BufferChatNext to open it",
+    (self.session.last_speaker or self.session.provider_name) .. title .. what .. ", :Huddle next to open it",
     outcome == "failed" and vim.log.levels.ERROR or vim.log.levels.INFO
   )
 end
@@ -507,12 +506,12 @@ function View:_on_session_change(reason)
 end
 
 ---Create the buffer that shows the session of a group member.
----@param member buffer_chat.Session
----@return buffer_chat.View
+---@param member huddle.Session
+---@return huddle.View
 function View:_create_log(member)
   if not member.log_url then
     view_seq = view_seq + 1
-    member.log_url = string.format("buffer-chat://%s/%d", (member.group_name:gsub("[^%w_.\128-\255-]", "-")), view_seq)
+    member.log_url = string.format("huddle://%s/%d", (member.group_name:gsub("[^%w_.\128-\255-]", "-")), view_seq)
   end
   local log = attach_view(vim.api.nvim_create_buf(false, true), member.log_url, {
     session = member,
@@ -540,7 +539,7 @@ end
 
 ---In a channel, the range of the task whose title or status line is at a row.
 ---@param row0 integer
----@return buffer_chat.BlockRange?
+---@return huddle.BlockRange?
 function View:_task_range_at(row0)
   if not self._group then
     return nil
@@ -631,7 +630,7 @@ end
 
 ---Open the session of a task that ran before the channel was opened. It is resumed as a chat of its own:
 ---the agent's session in the group is a new one.
----@param task buffer_chat.GroupTask
+---@param task huddle.GroupTask
 function View:_open_saved_log(task)
   local saved = self._saved_logs[task.session_id]
   local view = saved.view
@@ -848,7 +847,7 @@ function View:reply_at_cursor()
 
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].filetype = "buffer-chat-reply"
+  vim.bo[buf].filetype = "huddle-reply"
   vim.b[buf].completion = false
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(drafts[name] or "", "\n", { plain = true }))
   local win = vim.api.nvim_open_win(buf, true, {
@@ -866,7 +865,7 @@ function View:reply_at_cursor()
   })
   local color = self._agent_groups[name]
   if color then
-    vim.wo[win].winhighlight = string.format("FloatBorder:%s,FloatTitle:%s,FloatFooter:BufferChatMeta", color, color)
+    vim.wo[win].winhighlight = string.format("FloatBorder:%s,FloatTitle:%s,FloatFooter:HuddleMeta", color, color)
   end
   vim.wo[win].wrap = true
   vim.wo[win].linebreak = true
@@ -979,7 +978,7 @@ function View:refer_at_cursor()
 end
 
 ---@param warm_client? table
----@return buffer_chat.Session
+---@return huddle.Session
 function View:_create_session(warm_client)
   if self._log_of then
     return self.session
@@ -1018,7 +1017,7 @@ function View:_create_session(warm_client)
     saved_log_url = function(name, session_id)
       if not self._saved_logs[session_id] then
         view_seq = view_seq + 1
-        self._saved_logs[session_id] = { url = string.format("buffer-chat://%s/%d", (name:gsub("[^%w_.\128-\255-]", "-")), view_seq) }
+        self._saved_logs[session_id] = { url = string.format("huddle://%s/%d", (name:gsub("[^%w_.\128-\255-]", "-")), view_seq) }
       end
       return self._saved_logs[session_id].url
     end,
@@ -1097,7 +1096,7 @@ function View:load_session(opts)
 
   if provider_name ~= prev_provider and vim.api.nvim_buf_is_valid(self.buf) then
     view_seq = view_seq + 1
-    local buf_name = string.format("buffer-chat://%s/%d", provider_name, view_seq)
+    local buf_name = string.format("huddle://%s/%d", provider_name, view_seq)
     pcall(vim.api.nvim_buf_set_name, self.buf, buf_name)
   end
 
@@ -1269,7 +1268,7 @@ end
 
 function View:_init_buffer()
   local lines = {
-    "# Buffer Chat · " .. self.session.provider_name,
+    "# Huddle · " .. self.session.provider_name,
     "",
     render.SEPARATOR,
     render.PROMPT_HEADER,
@@ -1304,7 +1303,6 @@ function View:_restore_buffer()
   end)
   self:_set_prompt(table.concat(prompt, "\n"))
   self:_setup_keymaps()
-  self:_setup_commands()
   self:_setup_buf_guard()
   self:render_now()
 end
@@ -1387,14 +1385,14 @@ function View:_text_width()
 end
 
 ---The channel that this view shows, or that the agent of this log belongs to.
----@return buffer_chat.Group?
+---@return huddle.Group?
 function View:_channel_session()
   local home = self._log_of or self
   return home._group and home.session or nil
 end
 
 ---The keys that work on a message.
----@param title buffer_chat.Title
+---@param title huddle.Title
 ---@return string[]
 function View:_action_hints(title)
   local km, session = config.options.keymaps, self.session
@@ -1430,7 +1428,7 @@ function View:_action_hints(title)
 end
 
 ---Draw the right side of a title: when and how it went, and the keys if the cursor is on the message.
----@param title buffer_chat.Title
+---@param title huddle.Title
 ---@param hints? string[]
 function View:_draw_title(title, hints)
   local chunks = title.meta
@@ -1442,7 +1440,7 @@ function View:_draw_title(title, hints)
     local text = table.concat(hints, " · ")
     if vim.fn.strdisplaywidth(text) <= room then
       local both = vim.fn.strdisplaywidth(text) + 3 + render.chunks_width(chunks) <= room
-      chunks = vim.list_extend({ { text, "BufferChatActionHint" } }, both and vim.list_extend({ { "   " } }, chunks) or { { " " } })
+      chunks = vim.list_extend({ { text, "HuddleActionHint" } }, both and vim.list_extend({ { "   " } }, chunks) or { { " " } })
     end
   end
   if #chunks == 0 and not self._title_marks[title] then
@@ -1502,7 +1500,7 @@ function View:_draw_rails(rails, from, rows)
   for row = from, rows - 1 do
     if rails[row] then
       vim.api.nvim_buf_set_extmark(self.buf, rail_ns, row, 0, {
-        virt_text = { { "  ", rails[row] == "BufferChatUser" and "BufferChatUserLine" or nil } },
+        virt_text = { { "  ", rails[row] == "HuddleUser" and "HuddleUserLine" or nil } },
         virt_text_pos = "inline",
         hl_mode = "combine",
         priority = 100,
@@ -1522,17 +1520,17 @@ end
 function View:_composer_header()
   local km = config.options.keymaps
   local send, stop = render.key_label(km.send_insert), render.key_label(km.cancel)
-  local meta = "BufferChatMeta"
+  local meta = "HuddleMeta"
   if self._edit then
-    return { { "✎ Editing a sent message", "BufferChatComposerEdit" }, { " · its tasks are on hold", meta } },
+    return { { "✎ Editing a sent message", "HuddleComposerEdit" }, { " · its tasks are on hold", meta } },
       { { (send and send .. " send · " or "") .. "unchanged: " .. self:_leave_edit_hint() .. " ", meta } }
   end
   local right = { { stop and self.session:is_busy() and (stop .. " stop ") or "", meta } }
   local send_hint = send and (" · " .. send .. " send") or ""
   if self._group then
-    return { { "#" .. self._channel, "BufferChatPromptHeader" }, { " · @ mention · # ref · /add bot" .. send_hint, meta } }, right
+    return { { "#" .. self._channel, "HuddlePromptHeader" }, { " · @ mention · # ref · /add bot" .. send_hint, meta } }, right
   end
-  return { { "Message " .. (self.session.group_name or self.session.provider_name), "BufferChatPromptHeader" }, { send_hint, meta } }, right
+  return { { "Message " .. (self.session.group_name or self.session.provider_name), "HuddlePromptHeader" }, { send_hint, meta } }, right
 end
 
 ---Mark the first line of the prompt, and highlight mentions and the like while they are typed.
@@ -1545,7 +1543,7 @@ function View:_decorate_prompt()
   local lines = vim.api.nvim_buf_get_lines(self.buf, first, -1, false)
   for i = 1, #lines do
     vim.api.nvim_buf_set_extmark(self.buf, prompt_ns, first + i - 1, 0, {
-      virt_text = { { i == 1 and "› " or "  ", self._edit and "BufferChatComposerEdit" or "BufferChatPromptHeader" } },
+      virt_text = { { i == 1 and "› " or "  ", self._edit and "HuddleComposerEdit" or "HuddlePromptHeader" } },
       virt_text_pos = "inline",
       -- Typed text goes after it.
       right_gravity = false,
@@ -1844,9 +1842,9 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
   if new_sep_row < line_count then
     -- As wide as any window.
     pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, new_sep_row, 0, {
-      virt_text = { { ("─"):rep(math.max(vim.o.columns, 48)), self._edit and "BufferChatComposerEdit" or "BufferChatSeparator" } },
+      virt_text = { { ("─"):rep(math.max(vim.o.columns, 48)), self._edit and "HuddleComposerEdit" or "HuddleSeparator" } },
       virt_text_pos = "overlay",
-      line_hl_group = "BufferChatSeparator",
+      line_hl_group = "HuddleSeparator",
     })
   end
   if new_sep_row + 1 < line_count then
@@ -1856,7 +1854,7 @@ function View:render_now(override_prompt_lines, snap_to_prompt, preserve_cursor)
     pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, new_sep_row + 1, 0, {
       virt_text = left,
       virt_text_pos = "overlay",
-      line_hl_group = "BufferChatPromptHeader",
+      line_hl_group = "HuddlePromptHeader",
     })
     if render.chunks_width(left) + render.chunks_width(right) < (self._width or 80) then
       pcall(vim.api.nvim_buf_set_extmark, self.buf, hl_ns, new_sep_row + 1, 0, { virt_text = right, virt_text_pos = "right_align" })
@@ -1996,7 +1994,7 @@ function View:focus_prompt(enter_insert)
 end
 
 ---@param row0? integer
----@return buffer_chat.BlockRange?
+---@return huddle.BlockRange?
 function View:_collapsible_at(row0)
   if row0 == nil then
     row0 = vim.api.nvim_win_get_cursor(0)[1] - 1
@@ -2010,7 +2008,7 @@ function View:_collapsible_at(row0)
 end
 
 ---@param target "prompt"|"change"|"error"
----@param blk buffer_chat.Block
+---@param blk huddle.Block
 ---@return boolean
 local function is_jump_target(target, blk)
   if target == "prompt" then
@@ -2079,7 +2077,7 @@ function View:open_changed_files()
     util.notify("no edited files in this chat yet", vim.log.levels.INFO)
     return false
   end
-  vim.fn.setqflist({}, " ", { title = "buffer-chat: edited files", items = changes.quickfix_items(target.files) })
+  vim.fn.setqflist({}, " ", { title = "huddle: edited files", items = changes.quickfix_items(target.files) })
   vim.cmd("botright copen")
   return true
 end
@@ -2244,8 +2242,14 @@ function View:_handle_slash_command(trimmed)
     end)
     return true
   end
-  if cmd == "handoff" and (self._group or self._log_of) then
-    local ok, err = require("buffer-chat.relay").channel_handoff(self, rest)
+  if cmd == "handoff" then
+    local relay = require("huddle.relay")
+    local ok, err
+    if self._group or self._log_of then
+      ok, err = relay.channel_handoff(self, rest)
+    else
+      ok, err = relay.chat_handoff(self, rest)
+    end
     return true, not ok and err or nil
   end
   if cmd == "add" and (self._group or self._log_of) then
@@ -2545,7 +2549,7 @@ function View:_setup_keymaps()
   local buf = self.buf
   local function map(mode, lhs, rhs, desc)
     if lhs and lhs ~= false then
-      vim.keymap.set(mode, lhs, rhs, { buffer = buf, silent = true, desc = "buffer-chat: " .. desc })
+      vim.keymap.set(mode, lhs, rhs, { buffer = buf, silent = true, desc = "huddle: " .. desc })
     end
   end
 
@@ -2578,8 +2582,8 @@ function View:_setup_keymaps()
           if not self:_task_range_at(vim.api.nvim_win_get_cursor(0)[1] - 1) then
             return lhs:lower():find("leader>", 1, true) and "" or lhs
           end
-          return string.format("<Cmd>lua require('buffer-chat.view').get(%d):%s()<CR>", buf, method)
-        end, { buffer = buf, silent = true, expr = true, desc = "buffer-chat: " .. desc })
+          return string.format("<Cmd>lua require('huddle.view').get(%d):%s()<CR>", buf, method)
+        end, { buffer = buf, silent = true, expr = true, desc = "huddle: " .. desc })
       end
     end
     map_title(km.mention_topic, "reply_at_cursor", "reply to the topic of the title")
@@ -2640,12 +2644,12 @@ function View:_setup_keymaps()
   end, "stop session")
 
   map("n", km.handoff, function()
-    require("buffer-chat.relay").handoff()
+    require("huddle.relay").handoff()
   end, "hand off to a new chat or channel")
 
   if not self._group and not self._log_of then
     map("n", km.review, function()
-      require("buffer-chat.relay").review()
+      require("huddle.relay").review()
     end, "review last answer with another provider")
   end
 
@@ -2660,6 +2664,10 @@ function View:_setup_keymaps()
     self:open_changed_files()
   end, "list files edited in a turn")
 
+  map("n", km.tool_output, function()
+    self:open_tool_output_at_cursor()
+  end, "show the full output of the tool block")
+
   for _, target in ipairs({ "prompt", "change", "error" }) do
     map("n", km["next_" .. target], function()
       self:jump(target, 1)
@@ -2670,18 +2678,8 @@ function View:_setup_keymaps()
   end
 end
 
-function View:_setup_commands()
-  vim.api.nvim_buf_create_user_command(self.buf, "BufferChatQuote", function(opts)
-    self:quote(vim.api.nvim_buf_get_lines(self.buf, opts.line1 - 1, opts.line2, false), opts.line1 - 1)
-  end, { range = true, desc = "Quote transcript lines in the prompt with a comment" })
-  vim.api.nvim_buf_create_user_command(self.buf, "BufferChatFiles", function()
-    self:open_changed_files()
-  end, { desc = "List the files edited in a turn in the quickfix window" })
-  require("buffer-chat.commands").register_buffer(self.buf)
-end
-
 function View:_setup_autocmds()
-  local group = vim.api.nvim_create_augroup("BufferChatView_" .. tostring(self.buf), { clear = true })
+  local group = vim.api.nvim_create_augroup("HuddleView_" .. tostring(self.buf), { clear = true })
   vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "InsertEnter", "BufEnter", "WinEnter" }, {
     group = group,
     buffer = self.buf,
@@ -2778,7 +2776,7 @@ function View:destroy()
   end
   self._closed = true
   views_by_buf[self.buf] = nil
-  pcall(vim.api.nvim_del_augroup_by_name, "BufferChatView_" .. tostring(self.buf))
+  pcall(vim.api.nvim_del_augroup_by_name, "HuddleView_" .. tostring(self.buf))
   if last_buf == self.buf then
     last_buf = nil
   end

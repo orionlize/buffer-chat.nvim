@@ -1,12 +1,12 @@
-local changes = require("buffer-chat.changes")
-local config = require("buffer-chat.config")
-local drivers = require("buffer-chat.drivers")
-local state = require("buffer-chat.state")
-local util = require("buffer-chat.util")
+local changes = require("huddle.changes")
+local config = require("huddle.config")
+local drivers = require("huddle.drivers")
+local state = require("huddle.state")
+local util = require("huddle.util")
 
 local M = {}
 
----@class buffer_chat.Block
+---@class huddle.Block
 ---@field id string
 ---@field kind "user"|"assistant"|"thought"|"tool_call"|"plan"|"permission"|"notice"|"changes"|"status"
 ---@field text? string
@@ -38,14 +38,14 @@ local M = {}
 ---@field is_question? boolean
 ---@field is_elicitation? boolean
 ---@field questions? table[]
----@field files? buffer_chat.ChangedFile[] files edited during a turn
----@field changes? buffer_chat.Change[] proposed file changes of a permission request
+---@field files? huddle.ChangedFile[] files edited during a turn
+---@field changes? huddle.Change[] proposed file changes of a permission request
 ---@field link? string buffer name of an agent's log (group status line)
 ---@field active? boolean the agent is working (group status line)
 ---@field started_ns? integer
 
----@class buffer_chat.Session
----@field group? buffer_chat.Group the channel this session works for
+---@class huddle.Session
+---@field group? huddle.Group the channel this session works for
 ---@field group_name? string name of this session in the group, such as "claude#02"
 ---@field resume_id? string CLI session that a session of a group continues
 ---@field options_changed? boolean the user has set an option; it is lost when the CLI is restarted
@@ -57,7 +57,7 @@ local M = {}
 ---@field session_id? string
 ---@field title? string
 ---@field state "starting"|"idle"|"thinking"|"streaming"|"permission"|"cancelling"|"stopped"|"error"
----@field blocks buffer_chat.Block[]
+---@field blocks huddle.Block[]
 ---@field modes? table
 ---@field models? table
 ---@field config_options table[]
@@ -65,18 +65,18 @@ local M = {}
 ---@field skills table[]
 ---@field skills_loaded boolean
 ---@field usage? table
----@field pending_permissions buffer_chat.Block[]
+---@field pending_permissions huddle.Block[]
 ---@field stderr_tail string[]
 ---@field input_history string[]
 ---@field private _block_seq integer
----@field private _tool_blocks table<string, buffer_chat.Block>
----@field private _turn_plan_block? buffer_chat.Block
+---@field private _tool_blocks table<string, huddle.Block>
+---@field private _turn_plan_block? huddle.Block
 ---@field private _turn_active boolean
 ---@field private _thinking_started_ns? integer
 ---@field private _started boolean
 ---@field private _pre_perm_state? string
 ---@field private _on_change? fun(reason: string)
----@field private _on_permission? fun(block: buffer_chat.Block)
+---@field private _on_permission? fun(block: huddle.Block)
 ---@field private _auth_hint? string
 ---@field private _closing_on_error boolean
 local Session = {}
@@ -106,9 +106,9 @@ local function format_error(err)
 end
 
 ---@param provider_name string
----@param provider_cfg buffer_chat.ResolvedProvider|table
----@param opts? { cwd?: string, auth_hint?: string, warm_client?: table, block_prefix?: string, on_change?: fun(reason: string), on_permission?: fun(block: buffer_chat.Block) }
----@return buffer_chat.Session
+---@param provider_cfg huddle.ResolvedProvider|table
+---@param opts? { cwd?: string, auth_hint?: string, warm_client?: table, block_prefix?: string, on_change?: fun(reason: string), on_permission?: fun(block: huddle.Block) }
+---@return huddle.Session
 function M.new(provider_name, provider_cfg, opts)
   opts = opts or {}
   local cwd = opts.cwd or provider_cfg.cwd or vim.fn.getcwd()
@@ -274,13 +274,13 @@ function Session:tail_index()
   return i
 end
 
----@return buffer_chat.Block?
+---@return huddle.Block?
 function Session:_tail_block()
   return self.blocks[self:tail_index()]
 end
 
 ---Waiting messages stay below the output produced before the agent saw them.
----@param blk buffer_chat.Block
+---@param blk huddle.Block
 function Session:_append_block(blk)
   table.insert(self.blocks, self:tail_index() + 1, blk)
 end
@@ -839,7 +839,7 @@ function Session:_upsert_tool_call(update)
   self:_emit(is_stream_only and "tool_stream" or "tool")
 end
 
----@param block buffer_chat.Block
+---@param block huddle.Block
 ---@param option? table
 function Session:resolve_permission(block, option)
   if not block or block.perm_state ~= "pending" then
@@ -895,7 +895,7 @@ function Session:resolve_permission(block, option)
 end
 
 ---Reject a permission request and tell the agent why.
----@param block buffer_chat.Block
+---@param block huddle.Block
 ---@param reason string
 function Session:reject_permission(block, reason)
   if not block or block.perm_state ~= "pending" then

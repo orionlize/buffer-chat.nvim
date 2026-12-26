@@ -1,4 +1,4 @@
-local config = require("buffer-chat.config")
+local config = require("huddle.config")
 
 local M = {}
 
@@ -210,8 +210,19 @@ end
 ---@param level? integer
 function M.notify(msg, level)
   vim.schedule(function()
-    vim.notify("buffer-chat: " .. msg, level or vim.log.levels.INFO)
+    vim.notify("huddle: " .. msg, level or vim.log.levels.INFO)
   end)
+end
+
+---Directory of the saved chats and settings. Chats saved when the plugin was called buffer-chat stay where they are.
+---@return string
+function M.state_dir()
+  local state = vim.fn.stdpath("state")
+  local dir, old = state .. "/huddle", state .. "/buffer-chat"
+  if not vim.uv.fs_stat(dir) and vim.uv.fs_stat(old) then
+    return old
+  end
+  return dir
 end
 
 ---@param val table

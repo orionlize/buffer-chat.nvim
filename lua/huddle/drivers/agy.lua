@@ -1,5 +1,5 @@
-local jsonrpc_mod = require("buffer-chat.jsonrpc")
-local util = require("buffer-chat.util")
+local jsonrpc_mod = require("huddle.jsonrpc")
+local util = require("huddle.util")
 
 local M = {}
 
@@ -598,7 +598,7 @@ local function build_initialize_params()
         form = vim.empty_dict(),
       },
     },
-    clientInfo = { name = "buffer-chat", version = "0.1.0" },
+    clientInfo = { name = "huddle", version = "0.1.0" },
   }
 end
 
@@ -635,7 +635,7 @@ local function normalize_sessions_list(list_res, cwd)
   return sessions
 end
 
----@param client buffer_chat.JsonRpcClient
+---@param client huddle.JsonRpcClient
 ---@param capabilities table
 ---@param cwd string
 ---@param ttl_ms? integer
@@ -1013,12 +1013,12 @@ local function persist_agy_allow_rule(settings_path, rule)
   return true, nil
 end
 
----@class buffer_chat.AgyDriver
+---@class huddle.AgyDriver
 local AgyDriver = {}
 AgyDriver.__index = AgyDriver
 
 ---@param opts table
----@return buffer_chat.AgyDriver
+---@return huddle.AgyDriver
 function M.new(opts)
   local pcfg = opts.provider_cfg or {}
   local bin = (type(opts.cmd) == "table" and opts.cmd[1]) or "agy"

@@ -1,8 +1,8 @@
-local util = require("buffer-chat.util")
+local util = require("huddle.util")
 
 local M = {}
 
----@class buffer_chat.TransportOpts
+---@class huddle.TransportOpts
 ---@field cmd string[]
 ---@field cwd? string
 ---@field env? table<string, string>
@@ -10,18 +10,18 @@ local M = {}
 ---@field on_stderr? fun(line: string)
 ---@field on_exit? fun(code: integer, signal: integer)
 
----@class buffer_chat.Transport
+---@class huddle.Transport
 ---@field private _proc? vim.SystemObj
 ---@field private _stdout_buf string
 ---@field private _stderr_buf string
 ---@field private _closed boolean
 ---@field private _exited boolean
 ---@field private _kill_timer? uv.uv_timer_t
----@field private _opts buffer_chat.TransportOpts
+---@field private _opts huddle.TransportOpts
 local Transport = {}
 Transport.__index = Transport
 
----@type table<buffer_chat.Transport, boolean>
+---@type table<huddle.Transport, boolean>
 local live_transports = {}
 
 local cleanup_registered = false
@@ -30,7 +30,7 @@ local function ensure_cleanup_autocmd()
     return
   end
   cleanup_registered = true
-  local group = vim.api.nvim_create_augroup("BufferChatTransportCleanup", { clear = true })
+  local group = vim.api.nvim_create_augroup("HuddleTransportCleanup", { clear = true })
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
@@ -41,7 +41,7 @@ local function ensure_cleanup_autocmd()
   })
 end
 
----@param self buffer_chat.Transport
+---@param self huddle.Transport
 ---@param buf_key "_stdout_buf"|"_stderr_buf"
 ---@param data? string
 ---@param handler? fun(line: string)
@@ -77,8 +77,8 @@ local function feed_buffer(self, buf_key, data, handler)
   end
 end
 
----@param opts buffer_chat.TransportOpts
----@return buffer_chat.Transport
+---@param opts huddle.TransportOpts
+---@return huddle.Transport
 function M.new(opts)
   ensure_cleanup_autocmd()
   local self = setmetatable({

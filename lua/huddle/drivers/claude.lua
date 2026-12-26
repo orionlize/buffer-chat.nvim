@@ -1,5 +1,5 @@
-local transport_mod = require("buffer-chat.transport")
-local util = require("buffer-chat.util")
+local transport_mod = require("huddle.transport")
+local util = require("huddle.util")
 
 local M = {}
 
@@ -500,12 +500,12 @@ local function merge_named_entries(existing, incoming)
   return out
 end
 
----@class buffer_chat.ClaudeDriver
+---@class huddle.ClaudeDriver
 local ClaudeDriver = {}
 ClaudeDriver.__index = ClaudeDriver
 
 ---@param opts table
----@return buffer_chat.ClaudeDriver
+---@return huddle.ClaudeDriver
 function M.new(opts)
   local pcfg = opts.provider_cfg or {}
   return setmetatable({

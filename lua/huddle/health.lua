@@ -1,11 +1,11 @@
-local completion = require("buffer-chat.completion")
-local config = require("buffer-chat.config")
-local providers = require("buffer-chat.providers")
+local completion = require("huddle.completion")
+local config = require("huddle.config")
+local providers = require("huddle.providers")
 
 local M = {}
 
 function M.check()
-  vim.health.start("buffer-chat")
+  vim.health.start("huddle")
 
   if vim.fn.has("nvim-0.13") == 1 then
     vim.health.ok("Neovim " .. tostring(vim.version()))
@@ -22,9 +22,9 @@ function M.check()
   if ccfg and ccfg.enabled ~= false then
     vim.health.info("completion file finder: " .. completion.file_finder_name())
     if package.loaded["blink.cmp"] then
-      vim.health.ok("blink.cmp loaded (source module: buffer-chat.completion.blink)")
+      vim.health.ok("blink.cmp loaded (source module: huddle.completion.blink)")
     else
-      vim.health.info("blink.cmp not currently loaded (auto-registers on load or configure module `buffer-chat.completion.blink`)")
+      vim.health.info("blink.cmp not currently loaded (auto-registers on load or configure module `huddle.completion.blink`)")
     end
   end
 

@@ -153,7 +153,7 @@ run_test("channel: after: names in a list never start agents", function()
     local function accept(text, label)
       local col0 = text:find("|", 1, true) - 1
       local line, res = text:gsub("|", "", 1), nil
-      require("buffer-chat.completion").get_completions(g, line, 0, col0, function(r) res = r end)
+      require("huddle.completion").get_completions(g, line, 0, col0, function(r) res = r end)
       wait_for(function() return res end, 5000, "completion")
       for _, item in ipairs(res.items) do
         if item.label == label then
@@ -191,7 +191,7 @@ end)
 run_test("channel: after: completes agents that can be waited for", function()
   with_group(function(h)
     local g = h.g
-    local src = require("buffer-chat.completion.blink").new()
+    local src = require("huddle.completion.blink").new()
     ---@return table<string, string> status by label, table[] items
     local function complete(v, text)
       v:clear_prompt()
@@ -311,7 +311,7 @@ end)
 
 run_test("channel: concurrent permissions are resolved independently", function()
   with_group(function(h)
-    local config = require("buffer-chat.config")
+    local config = require("huddle.config")
     local orig_auto = config.options.auto_prompt_permissions
     config.options.auto_prompt_permissions = false
     local ok, err = pcall(function()
@@ -497,7 +497,7 @@ run_test("channel: /cancel cancels the named tasks", function()
     end
     local function labels(v, line)
       local res
-      require("buffer-chat.completion").get_completions(v.session, line, 0, #line, function(r) res = r end, { above = {}, below = {} })
+      require("huddle.completion").get_completions(v.session, line, 0, #line, function(r) res = r end, { above = {}, below = {} })
       return vim.tbl_map(function(item) return item.label end, res.items), res.items
     end
 

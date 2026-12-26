@@ -1,8 +1,8 @@
-local config = require("buffer-chat.config")
-local group_mod = require("buffer-chat.group")
-local providers = require("buffer-chat.providers")
-local util = require("buffer-chat.util")
-local view_mod = require("buffer-chat.view")
+local config = require("huddle.config")
+local group_mod = require("huddle.group")
+local providers = require("huddle.providers")
+local util = require("huddle.util")
+local view_mod = require("huddle.view")
 
 local M = {}
 
@@ -44,7 +44,7 @@ Check the claims below against the code. If they concern code changes, inspect t
 
 List concrete problems first, most severe first, each with file:line and why it is wrong. Then say what you could not verify. If you find no real problems, say so plainly.]]
 
----@param blocks buffer_chat.Block[]
+---@param blocks huddle.Block[]
 ---@param first integer
 ---@return string
 local function assistant_text(blocks, first)
@@ -65,7 +65,7 @@ function M._extract_draft(text)
 end
 
 ---Last user request and the answer that followed it.
----@param blocks buffer_chat.Block[]
+---@param blocks huddle.Block[]
 ---@return string? request, string? answer
 local function last_exchange(blocks)
   local steers = {}
@@ -104,29 +104,17 @@ function M._parse_args(args)
   return nil, trimmed
 end
 
----@return buffer_chat.View?
-local function idle_source()
-  local source = view_mod.get(vim.api.nvim_get_current_buf())
-  if not source then
-    util.notify("not in a buffer-chat buffer", vim.log.levels.WARN)
-    return nil
-  end
-  if source.session.is_group or source.session.group then
-    util.notify("not available in a channel; use /add to ask another provider", vim.log.levels.WARN)
-    return nil
-  end
+---@param source huddle.View a chat that is not a channel
+---@return string? err why there is nothing to hand off or review now
+local function not_ready(source)
   if source.session:is_busy() then
-    util.notify("wait for the current turn to finish first", vim.log.levels.WARN)
-    return nil
+    return "wait for the current turn to finish first"
+  elseif not last_exchange(source.session.blocks) then
+    return "this chat has no answer to work from yet"
   end
-  if not last_exchange(source.session.blocks) then
-    util.notify("this chat has no answer to work from yet", vim.log.levels.WARN)
-    return nil
-  end
-  return source
 end
 
----@param source buffer_chat.View
+---@param source huddle.View
 ---@param provider string
 ---@param goal string
 local function start_handoff(source, provider, goal)
@@ -165,7 +153,7 @@ end
 ---Have an agent of a channel draft the first message of another channel, and open that one.
 ---A topic that the goal mentions (`@a#01`) writes the draft, or else the one of the log or title the cursor is in, or
 ---else the one that answered last. The draft adds the providers that it mentions (`@b`), or else the one of the writer.
----@param source buffer_chat.View a channel, or the log of one of its agents
+---@param source huddle.View a channel, or the log of one of its agents
 ---@param args string "<channel> <goal>"
 ---@return boolean, string? err
 function M.channel_handoff(source, args)
@@ -256,19 +244,8 @@ function M.channel_handoff(source, args)
   return true
 end
 
----@param source buffer_chat.View
----@param args string
-local function handoff_from_channel(source, args)
-  local function run(text)
-    local ok, err = M.channel_handoff(source, text)
-    if not ok then
-      util.notify(err or "failed to request handoff", vim.log.levels.WARN)
-    end
-  end
-  if args ~= "" then
-    run(args)
-    return
-  end
+---@param source huddle.View
+local function handoff_from_channel(source)
   vim.ui.input({ prompt = "Hand off to channel: " }, function(name)
     name = vim.trim(name or "")
     if name == "" or source._closed then
@@ -278,55 +255,73 @@ local function handoff_from_channel(source, args)
       return
     end
     vim.ui.input({ prompt = "Goal (#" .. name:gsub("^#", "") .. "): " }, function(goal)
-      if vim.trim(goal or "") ~= "" and not source._closed then
-        run(name .. " " .. goal)
+      if vim.trim(goal or "") == "" or source._closed then
+        return
+      end
+      local ok, err = M.channel_handoff(source, name .. " " .. goal)
+      if not ok then
+        util.notify(err or "failed to request handoff", vim.log.levels.WARN)
       end
     end)
   end)
 end
 
----@param args? string "[provider] <goal>", or "<channel> <goal>" in a channel
-function M.handoff(args)
-  local current = view_mod.get(vim.api.nvim_get_current_buf())
-  if current and (current._group or current._log_of) then
-    handoff_from_channel(current, vim.trim(args or ""))
-    return
-  end
-  local source = idle_source()
-  if not source then
-    return
+---Have the agent of a chat draft the first prompt of a new chat, and open that one.
+---@param source huddle.View a chat that is not a channel
+---@param args string "[provider] [goal]"; asks for the goal if there is none
+---@return boolean, string? err
+function M.chat_handoff(source, args)
+  local err = not_ready(source)
+  if err then
+    return false, err
   end
   local provider, goal = M._parse_args(args)
   provider = provider or source.session.provider_name
-  local resolved, err = providers.resolve(provider, config.options.providers[provider])
+  local resolved, resolve_err = providers.resolve(provider, config.options.providers[provider])
   if not resolved then
-    util.notify(err or ("cannot start provider: " .. provider), vim.log.levels.ERROR)
-    return
+    return false, resolve_err or ("cannot start provider: " .. provider)
   end
-  if goal ~= "" then
-    start_handoff(source, provider, goal)
-    return
-  end
-  vim.ui.input({ prompt = "Handoff goal (" .. provider .. "): " }, function(input)
-    input = vim.trim(input or "")
-    if input ~= "" and not source._closed then
-      start_handoff(source, provider, input)
+  -- After submit() is done with the source.
+  vim.schedule(function()
+    if source._closed then
+      return
+    elseif goal ~= "" then
+      start_handoff(source, provider, goal)
+      return
     end
+    vim.ui.input({ prompt = "Handoff goal (" .. provider .. "): " }, function(input)
+      input = vim.trim(input or "")
+      if input ~= "" and not source._closed then
+        start_handoff(source, provider, input)
+      end
+    end)
   end)
+  return true
 end
 
----@param source buffer_chat.View
+---Hand off from the current chat or channel, and ask for the goal.
+function M.handoff()
+  local source = view_mod.get(vim.api.nvim_get_current_buf())
+  if not source then
+    return
+  elseif source._group or source._log_of then
+    handoff_from_channel(source)
+    return
+  end
+  local ok, err = M.chat_handoff(source, "")
+  if not ok then
+    util.notify(err or "failed to request handoff", vim.log.levels.WARN)
+  end
+end
+
+---@param source huddle.View
 ---@param provider string
----@param focus string
-local function start_review(source, provider, focus)
+local function start_review(source, provider)
   local request, answer = last_exchange(source.session.blocks)
   if not request or not answer then
     return
   end
   local parts = { REVIEW_PROMPT }
-  if focus ~= "" then
-    parts[#parts + 1] = "Focus on: " .. focus
-  end
   parts[#parts + 1] = "The user's request was:\n\n" .. quote(request)
   parts[#parts + 1] = "The other agent answered:\n\n" .. quote(answer)
   local cfg = config.options.providers[provider]
@@ -338,20 +333,24 @@ local function start_review(source, provider, focus)
   })
 end
 
----@param args? string "[provider] [focus]"
-function M.review(args)
-  local source = idle_source()
-  if not source then
+---Have another provider review the last answer of the current chat.
+function M.review()
+  local source = view_mod.get(vim.api.nvim_get_current_buf())
+  if not source or source._group or source._log_of then
     return
   end
-  local provider, focus = M._parse_args(args)
-  provider = provider or config.options.review_provider
+  local err = not_ready(source)
+  if err then
+    util.notify(err, vim.log.levels.WARN)
+    return
+  end
+  local provider = config.options.review_provider
   if provider then
     if not config.options.providers[provider] then
       util.notify("unknown provider: " .. tostring(provider), vim.log.levels.ERROR)
       return
     end
-    start_review(source, provider, focus)
+    start_review(source, provider)
     return
   end
   local names = vim.tbl_filter(function(name)
@@ -359,16 +358,16 @@ function M.review(args)
       and providers.resolve(name, config.options.providers[name]) ~= nil
   end, config.provider_names())
   if #names == 0 then
-    util.notify("no other provider is available; name one with :BufferChatReview <provider>", vim.log.levels.WARN)
+    util.notify("no other provider is available; set review_provider in setup()", vim.log.levels.WARN)
     return
   end
   if #names == 1 then
-    start_review(source, names[1], focus)
+    start_review(source, names[1])
     return
   end
   vim.ui.select(names, { prompt = "Review with" }, function(choice)
     if choice and not source._closed then
-      start_review(source, choice, focus)
+      start_review(source, choice)
     end
   end)
 end
